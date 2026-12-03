@@ -430,6 +430,21 @@ class CapriVisionTests(unittest.TestCase):
             # Stale frame check (max_age_s=0)
             self.assertIsNone(self.mod.read_live_ring_frame(ring_path, max_age_s=0.0))
 
+    def test_clean_ocr_lines_strips_single_char_noise_and_bounds_length(self) -> None:
+        raw_lines = ["о", "х", "≡", "  ", "Terminal: pytest passed", "Terminal: pytest passed", "Error 502", "x" * 5000]
+        cleaned = self.mod.clean_ocr_lines(raw_lines, max_chars=200)
+        self.assertNotIn("о", cleaned)
+        self.assertNotIn("≡", cleaned)
+        self.assertIn("Terminal: pytest passed", cleaned)
+        self.assertIn("Error 502", cleaned)
+        self.assertLessEqual(len("\n".join(cleaned)), 210)
+
+    def test_optimize_pil_image_encodes_jpeg_directly(self) -> None:
+        img = Image.new("RGB", (2560, 1440), (30, 90, 180))
+        data_url, meta = self.mod.optimize_pil_image(img, max_dim=1280, quality=80)
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+        self.assertEqual((meta["width"], meta["height"]), (1280, 720))
+
 
 if __name__ == "__main__":
     unittest.main()

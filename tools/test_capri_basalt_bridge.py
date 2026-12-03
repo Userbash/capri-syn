@@ -352,6 +352,32 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertEqual(count3, 0)
         self.assertIs(out3, text_only)
 
+    def test_vision_middleware_redacts_api_key_in_error_messages(self) -> None:
+        def failing_vision(_url: str, _prompt: str) -> str:
+            raise RuntimeError("HTTP 401 Bearer secret-token-xyz-987 rejected")
+
+        payload = {
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,Q0NDQw=="}}],
+            }],
+        }
+        bridge._VISION_DESC_CACHE.clear()
+        orig_env = bridge.os.environ.get("CAPRI_VISION_API_KEY")
+        bridge.os.environ["CAPRI_VISION_API_KEY"] = "secret-token-xyz-987"
+        try:
+            out, count = bridge.resolve_multimodal_images(payload, vision_fn=failing_vision)
+        finally:
+            if orig_env is None:
+                bridge.os.environ.pop("CAPRI_VISION_API_KEY", None)
+            else:
+                bridge.os.environ["CAPRI_VISION_API_KEY"] = orig_env
+        self.assertEqual(count, 1)
+        txt = out["messages"][0]["content"][0]["text"]
+        self.assertNotIn("secret-token-xyz-987", txt)
+        self.assertIn("<REDACTED>", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -237,7 +237,11 @@ def resolve_multimodal_images(
                     try:
                         desc = fn(img_url, prompt)
                     except Exception as exc:
-                        desc = f"[Vision error: {exc}]"
+                        _, api_key, _, _ = _load_vision_settings()
+                        err_msg = str(exc)
+                        if api_key:
+                            err_msg = err_msg.replace(api_key, "<REDACTED>")
+                        desc = f"[Vision error: {err_msg}]"
                     else:
                         with _VISION_CACHE_LOCK:
                             _VISION_DESC_CACHE[cache_key] = desc

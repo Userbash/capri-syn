@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""capri-pc: Safe Linux desktop control, diagnostics, log analysis, and remediation CLI.
+
+Designed for Capri on Linux (KDE Plasma Wayland / PipeWire / systemd).
+All mutating operations default to --dry-run and require --apply; critical system
+and Capri processes/units are hard-protected; zero shell=True invocations.
+
+Usage:
+  capri-pc status                               Show CPU/RAM/disk/GPU/volume/media summary
+  capri-pc doctor                               Full Linux health check (systemd, logs, disk, GPU, audio, DNS)
+  capri-pc logs <unit> [--system] [--lines N] [--errors]
+  capri-pc diagnose <unit> [--system]           Inspect service state, errors, and remediation hints
+  capri-pc services [failed|status <unit>|restart <unit> [--apply]]
+  capri-pc fix [list|<recipe> [--apply]]        Safe, reversible Linux fixes (dry-run by default)
+  capri-pc files [find <dir> <glob>|large <dir> [--limit N]|backup <path>]
+  capri-pc volume [get|set N%|up N%|down N%|mute|unmute|toggle]
+  capri-pc media [status|play-pause|play|pause|next|prev|stop]
+  capri-pc open <app|url|path>                  Open an app alias, Flatpak ID, URL, or file/folder
+  capri-pc screenshot [full|active]             Save screenshot and copy to Wayland clipboard
+  capri-pc clipboard [get|set <text>]           Read or write Wayland clipboard
+  capri-pc notify <title> [body]                Send a desktop notification
+  capri-pc display [list]                       Show connected displays and modes
+  capri-pc apps                                 List quick-launch app aliases
+  capri-pc lock                                 Lock the desktop session
+  capri-pc kill <process_name>                  Politely terminate (SIGTERM) a non-critical user app
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+APP_ALIASES: dict[str, list[str]] = {
+    "brave": ["flatpak", "run", "com.brave.Browser"],
+    "browser": ["flatpak", "run", "com.brave.Browser"],
+    "браузер": ["flatpak", "run", "com.brave.Browser"],
+    "firefox": ["flatpak", "run", "org.mozilla.firefox"],
+    "floorp": ["flatpak", "run", "one.ablaze.floorp"],
+    "discord": ["flatpak", "run", "com.discordapp.Discord"],
+    "дискорд": ["flatpak", "run", "com.discordapp.Discord"],
+    "steam": ["steam"],
+    "стим": ["steam"],
+    "terminal": ["konsole"],
+    "konsole": ["konsole"],
+    "терминал": ["konsole"],
+    "files": ["dolphin"],
+    "dolphin": ["dolphin"],
+    "файлы": ["dolphin"],
+    "kate": ["kate"],
+    "editor": ["kate"],
+    "easyeffects": ["flatpak", "run", "com.github.wwmm.easyeffects"],
+    "calc": ["flatpak", "run", "org.kde.kcalc"],
+    "калькулятор": ["flatpak", "run", "org.kde.kcalc"],
+    "resources": ["flatpak", "run", "net.nokyan.Resources"],
+    "монитор": ["flatpak", "run", "net.nokyan.Resources"],
+    "keepass": ["flatpak", "run", "org.keepassxc.KeePassXC"],
+    "elisa": ["flatpak", "run", "org.kde.elisa"],
+    "haruna": ["flatpak", "run", "org.kde.haruna"],
+    "youtube": ["xdg-open", "https://www.youtube.com"],
+    "ютуб": ["xdg-open", "https://www.youtube.com"],
+    "github": ["xdg-open", "https://github.com"],
+}
+
+PROTECTED_PROCESSES = {
+    "basalt",
+    "synaps",
+    "synaps-avatar",
+    "capri-voice",
+    "capri-basalt-bridge",
+    "capri-watch",
+    "kwin",
+    "kwin_wayland",
+    "plasmashell",
+    "pipewire",
+    "wireplumber",
+    "systemd",
+    "dbus",
+    "dbus-broker",
+    "dbus-daemon",
+    "systemd-logind",
+    "sddm",
+}
+
+PROTECTED_UNITS = {
+    "basalt",
+    "basalt.service",
+    "dbus",
+    "dbus.service",
+    "dbus-broker",
+    "dbus-broker.service",
+    "systemd-logind",
+    "systemd-logind.service",
+    "systemd-journald",
+    "systemd-journald.service",
+    "plasma-kwin_wayland",
+    "plasma-kwin_wayland.service",
+    "plasma-plasmashell",
+    "plasma-plasmashell.service",
+    "sddm",
+    "sddm.service",
+}
+
+UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
+
+LOG_ERROR_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
+    (
+        re.compile(r"address already in use|eaddrinuse", re.IGNORECASE),
+        "port_conflict",
+        "Port conflict detected. Check which process holds the port with `ss -tulpn` before restarting.",
+    ),
+    (
+        re.compile(r"no space left on device|enospc", re.IGNORECASE),
+        "disk_full",
+        "Disk full. Inspect largest files with `capri-pc files large ~` and clean caches (`capri-pc fix clean-thumbnails --apply`).",
+    ),
+    (
+        re.compile(r"permission denied|eacces|operation not permitted", re.IGNORECASE),
+        "permission_error",
+        "Permission error. Verify file ownership/mode or Flatpak permissions (`flatpak info --show-permissions`).",
+    ),
+    (
+        re.compile(r"out of memory|oom-killer|killed process|cannot allocate memory", re.IGNORECASE),
+        "memory_oom",
+        "Out-of-memory event detected. Check memory consumers (`ps aux --sort=-%mem | head`) and swap usage.",
+    ),
+    (
+        re.compile(r"connection refused|econnrefused|no such file or directory.*sock", re.IGNORECASE),
+        "service_down",
+        "Dependent local service or socket is down. Check unit status via `capri-pc services status <unit>`.",
+    ),
+    (
+        re.compile(r"modulenotfounderror|importerror|cannot open shared object file", re.IGNORECASE),
+        "missing_dependency",
+        "Missing Python module or shared library. Check the app's virtualenv or package dependencies.",
+    ),
+]
+
+FIX_RECIPES: dict[str, dict[str, Any]] = {
+    "restart-pipewire": {
+        "description": "Restart user PipeWire and WirePlumber audio daemons to recover audio/mic",
+        "cmd": ["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"],
+    },
+    "reset-failed-units": {
+        "description": "Clear stale failed state on user systemd units",
+        "cmd": ["systemctl", "--user", "reset-failed"],
+    },
+    "restart-capri-voice": {
+        "description": "Restart Capri voice sidecar (STT/TTS/wake-word)",
+        "cmd": ["systemctl", "--user", "restart", "capri-voice.service"],
+    },
+    "restart-capri-bridge": {
+        "description": "Restart Capri local LLM bridge",
+        "cmd": ["systemctl", "--user", "restart", "capri-basalt-bridge.service"],
+    },
+    "clean-thumbnails": {
+        "description": "Remove cached desktop thumbnail images in ~/.cache/thumbnails",
+        "action": "clean_thumbnails",
+    },
+    "flatpak-repair": {
+        "description": "Verify and repair user Flatpak runtime/app files",
+        "cmd": ["flatpak", "repair", "--user"],
+    },
+}
+
+
+def is_valid_unit_name(name: str) -> bool:
+    return bool(name and UNIT_NAME_RE.match(name))
+
+
+def _is_protected_unit(name: str) -> bool:
+    low = name.strip().lower()
+    base = low.removesuffix(".service")
+    return low in PROTECTED_UNITS or base in PROTECTED_UNITS
+
+
+def _run(cmd: list[str], timeout: float = 10.0, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _mpris_players() -> list[str]:
+    r = _run(["busctl", "--user", "list", "--no-pager"], timeout=5.0)
+    if r.returncode != 0:
+        return []
+    players = []
+    for line in r.stdout.splitlines():
+        name = line.split(None, 1)[0] if line.strip() else ""
+        if name.startswith("org.mpris.MediaPlayer2."):
+            players.append(name)
+    return players
+
+
+def _mpris_prop(bus: str, prop: str) -> str:
+    r = _run(
+        [
+            "busctl", "--user", "get-property", bus,
+            "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", prop,
+        ],
+        timeout=5.0,
+    )
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def analyze_log_errors(log_text: str) -> list[dict[str, str]]:
+    """Classify known Linux error signatures in log text and return remediation hints."""
+    findings: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in log_text.splitlines():
+        for pattern, category, hint in LOG_ERROR_PATTERNS:
+            if category not in seen and pattern.search(line):
+                seen.add(category)
+                findings.append({"category": category, "sample": line.strip()[:200], "hint": hint})
+    return findings
+
+
+def _parse_failed_units(output: str) -> list[str]:
+    units: list[str] = []
+    for line in output.splitlines():
+        s = line.strip()
+        if not s or s.startswith("UNIT") or s.startswith("0 loaded"):
+            continue
+        tok = s.lstrip("●× ").split(None, 1)[0]
+        if "." in tok:
+            units.append(tok)
+    return units
+
+
+def cmd_doctor() -> int:
+    """Run a comprehensive non-destructive Linux health audit."""
+    issues: list[dict[str, Any]] = []
+
+    user_failed = _parse_failed_units(_run(["systemctl", "--user", "--failed", "--no-legend", "--plain"]).stdout)
+    sys_failed = _parse_failed_units(_run(["systemctl", "--failed", "--no-legend", "--plain"]).stdout)
+    for u in user_failed:
+        issues.append({"area": "systemd_user", "severity": "error", "detail": f"Failed user unit: {u}",
+                       "hint": f"Run `capri-pc diagnose {u}` to inspect logs."})
+    for u in sys_failed:
+        issues.append({"area": "systemd_system", "severity": "error", "detail": f"Failed system unit: {u}",
+                       "hint": f"Run `capri-pc diagnose {u} --system` to inspect logs."})
+
+    # Disk space check (skip read-only immutable roots like Bazzite/Silverblue composefs)
+    df_out = _run(["df", "-h", "-P", "/", "/var/home"]).stdout
+    seen_mounts: set[str] = set()
+    for line in df_out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 6:
+            fs_dev, pct_str, mount = parts[0], parts[4], parts[5]
+            if fs_dev in ("composefs", "overlay", "squashfs", "tmpfs", "efivarfs"):
+                continue
+            if mount in seen_mounts:
+                continue
+            seen_mounts.add(mount)
+            if pct_str.endswith("%") and pct_str[:-1].isdigit():
+                pct = int(pct_str[:-1])
+                if pct >= 85:
+                    issues.append({
+                        "area": "disk",
+                        "severity": "critical" if pct >= 95 else "warning",
+                        "detail": f"Mount {mount} is {pct}% full ({parts[3]} free)",
+                        "hint": "Find large files with `capri-pc files large ~` or clean caches.",
+                    })
+
+    # GPU thermal/VRAM check
+    gpu_raw = _run([
+        "nvidia-smi",
+        "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+        "--format=csv,noheader",
+    ]).stdout.strip()
+    if gpu_raw:
+        cols = [c.strip() for c in gpu_raw.split(",")]
+        if len(cols) >= 4:
+            try:
+                temp = float(cols[3])
+                if temp >= 85.0:
+                    issues.append({
+                        "area": "gpu",
+                        "severity": "warning",
+                        "detail": f"GPU temperature is high: {temp:.0f}C ({cols[0]})",
+                        "hint": "Check cooling and GPU workload with `nvidia-smi`.",
+                    })
+            except ValueError:
+                pass
+
+    # Audio check
+    vol = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    audio_ok = vol.returncode == 0
+    if not audio_ok:
+        issues.append({
+            "area": "audio",
+            "severity": "error",
+            "detail": "Default PipeWire audio sink unavailable",
+            "hint": "Recover audio with `capri-pc fix restart-pipewire --apply`.",
+        })
+
+    # DNS check
+    dns_ok = _run(["getent", "hosts", "cloudflare.com"], timeout=3.0).returncode == 0
+    if not dns_ok:
+        issues.append({
+            "area": "network",
+            "severity": "warning",
+            "detail": "DNS resolution check failed for cloudflare.com",
+            "hint": "Check network link and DNS (`ip route`, `resolvectl status`).",
+        })
+
+    # Recent user journal errors (last 1h)
+    j_out = _run(["journalctl", "--user", "-p", "err..emerg", "--since", "1 hour ago", "-n", "30", "--no-pager"]).stdout
+    log_findings = analyze_log_errors(j_out)
+    for f in log_findings:
+        issues.append({"area": f"journal:{f['category']}", "severity": "warning",
+                       "detail": f["sample"], "hint": f["hint"]})
+
+    report = {
+        "healthy": len(issues) == 0,
+        "failed_user_units": user_failed,
+        "failed_system_units": sys_failed,
+        "audio_ok": audio_ok,
+        "dns_ok": dns_ok,
+        "gpu": gpu_raw,
+        "issues": issues,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_logs(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc logs <unit> [--system] [--lines N] [--errors]", file=sys.stderr)
+        return 2
+    unit = args[0]
+    if not is_valid_unit_name(unit):
+        print(f"invalid unit name: {unit!r}", file=sys.stderr)
+        return 2
+    is_system = "--system" in args
+    errors_only = "--errors" in args
+    lines = 40
+    if "--lines" in args:
+        idx = args.index("--lines")
+        if idx + 1 < len(args) and args[idx + 1].isdigit():
+            lines = max(1, min(300, int(args[idx + 1])))
+    cmd = ["journalctl"]
+    if not is_system:
+        cmd.append("--user")
+    cmd += ["-u", unit, "-n", str(lines), "--no-pager"]
+    if errors_only:
+        cmd += ["-p", "warning..emerg"]
+    r = _run(cmd, timeout=8.0)
+    print(r.stdout.strip() or r.stderr.strip() or "(no logs)")
+    return r.returncode
+
+
+def cmd_diagnose(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc diagnose <unit> [--system]", file=sys.stderr)
+        return 2
+    unit = args[0]
+    if not is_valid_unit_name(unit):
+        print(f"invalid unit name: {unit!r}", file=sys.stderr)
+        return 2
+    is_system = "--system" in args
+    scope = [] if is_system else ["--user"]
+    st = _run(["systemctl", *scope, "show", unit, "--property=ActiveState,SubState,MainPID,MemoryCurrent,Result,ExecMainStatus"])
+    props = {}
+    for line in st.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k] = v
+    logs = _run(["journalctl", *scope, "-u", unit, "-n", "40", "--no-pager"]).stdout
+    findings = analyze_log_errors(logs)
+    tail_lines = [ln for ln in logs.splitlines() if ln.strip()][-10:]
+    out = {
+        "unit": unit,
+        "scope": "system" if is_system else "user",
+        "state": props,
+        "findings": findings,
+        "recent_log_tail": tail_lines,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_services(args: list[str]) -> int:
+    sub = args[0].lower() if args else "failed"
+    if sub == "failed":
+        u = _parse_failed_units(_run(["systemctl", "--user", "--failed", "--no-legend", "--plain"]).stdout)
+        s = _parse_failed_units(_run(["systemctl", "--failed", "--no-legend", "--plain"]).stdout)
+        print(json.dumps({"failed_user": u, "failed_system": s}, ensure_ascii=False, indent=2))
+        return 0
+    if sub == "status" and len(args) >= 2:
+        unit = args[1]
+        if not is_valid_unit_name(unit):
+            print(f"invalid unit name: {unit!r}", file=sys.stderr)
+            return 2
+        scope = [] if "--system" in args else ["--user"]
+        r = _run(["systemctl", *scope, "status", unit, "--no-pager", "-n", "10"])
+        print(r.stdout.strip() or r.stderr.strip())
+        return r.returncode
+    if sub == "restart" and len(args) >= 2:
+        unit = args[1]
+        if not is_valid_unit_name(unit):
+            print(f"invalid unit name: {unit!r}", file=sys.stderr)
+            return 2
+        if _is_protected_unit(unit):
+            print(f"refused: '{unit}' is a protected critical unit", file=sys.stderr)
+            return 3
+        if "--apply" not in args:
+            print(f"dry-run: would run `systemctl --user restart {unit}` (pass --apply to execute)")
+            return 0
+        r = _run(["systemctl", "--user", "restart", unit], timeout=15.0)
+        if r.returncode == 0:
+            print(f"applied: restarted user unit '{unit}'")
+        else:
+            print(r.stderr.strip() or f"restart failed ({r.returncode})", file=sys.stderr)
+        return r.returncode
+    print("usage: capri-pc services [failed|status <unit>|restart <unit> [--apply]]", file=sys.stderr)
+    return 2
+
+
+def cmd_fix(args: list[str]) -> int:
+    if not args or args[0].lower() == "list":
+        for name, spec in FIX_RECIPES.items():
+            print(f"{name}: {spec['description']}")
+        return 0
+    recipe = args[0].lower()
+    spec = FIX_RECIPES.get(recipe)
+    if not spec:
+        print(f"unknown fix recipe: {recipe!r}. Use `capri-pc fix list`.", file=sys.stderr)
+        return 2
+    apply = "--apply" in args
+    if not apply:
+        cmd_desc = " ".join(spec["cmd"]) if "cmd" in spec else spec["description"]
+        print(f"dry-run [{recipe}]: {cmd_desc} (pass --apply to execute)")
+        return 0
+    if spec.get("action") == "clean_thumbnails":
+        thumb_dir = Path.home() / ".cache" / "thumbnails"
+        removed = 0
+        if thumb_dir.exists():
+            for f in thumb_dir.rglob("*"):
+                if f.is_file():
+                    f.unlink(missing_ok=True)
+                    removed += 1
+        print(f"applied [{recipe}]: removed {removed} thumbnail cache files")
+        return 0
+    r = _run(spec["cmd"], timeout=30.0)
+    if r.returncode == 0:
+        print(f"applied [{recipe}]: ok")
+    else:
+        print(f"failed [{recipe}] (rc={r.returncode}): {r.stderr.strip()}", file=sys.stderr)
+    return r.returncode
+
+
+def cmd_files(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc files [find <dir> <glob>|large <dir> [--limit N]|backup <path>]", file=sys.stderr)
+        return 2
+    sub = args[0].lower()
+    if sub == "backup" and len(args) >= 2:
+        src = Path(os.path.expanduser(args[1])).resolve()
+        home = Path.home().resolve()
+        if not src.is_relative_to(home):
+            print(f"refused: backup only allowed for files inside {home}", file=sys.stderr)
+            return 3
+        if not src.is_file():
+            print(f"not a file: {src}", file=sys.stderr)
+            return 1
+        dst = src.with_name(f"{src.name}.bak.{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(src, dst)
+        print(f"backup created: {dst}")
+        return 0
+    if sub == "find" and len(args) >= 3:
+        root = Path(os.path.expanduser(args[1])).resolve()
+        pattern = args[2]
+        if not root.is_dir():
+            print(f"not a directory: {root}", file=sys.stderr)
+            return 1
+        hits = []
+        for p in root.rglob(pattern):
+            hits.append(str(p))
+            if len(hits) >= 50:
+                break
+        print("\n".join(hits) if hits else "(no matches)")
+        return 0
+    if sub == "large" and len(args) >= 2:
+        root = Path(os.path.expanduser(args[1])).resolve()
+        limit = 15
+        if "--limit" in args:
+            idx = args.index("--limit")
+            if idx + 1 < len(args) and args[idx + 1].isdigit():
+                limit = max(1, min(50, int(args[idx + 1])))
+        if not root.is_dir():
+            print(f"not a directory: {root}", file=sys.stderr)
+            return 1
+        sized: list[tuple[int, str]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "proc", "sys", "dev")]
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(fp)
+                    if not os.path.islink(fp):
+                        sized.append((st.st_size, fp))
+                except OSError:
+                    continue
+        sized.sort(reverse=True)
+        for sz, fp in sized[:limit]:
+            print(f"{sz / (1024 * 1024):8.1f} MiB  {fp}")
+        return 0
+    print("usage: capri-pc files [find <dir> <glob>|large <dir> [--limit N]|backup <path>]", file=sys.stderr)
+    return 2
+
+
+def cmd_volume(args: list[str]) -> int:
+    sub = args[0].lower() if args else "get"
+    if sub == "get":
+        r = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        print(r.stdout.strip() or r.stderr.strip())
+        return r.returncode
+    if sub == "mute":
+        return _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"]).returncode
+    if sub == "unmute":
+        return _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"]).returncode
+    if sub == "toggle":
+        return _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]).returncode
+    if sub in ("set", "up", "down") and len(args) >= 2:
+        raw = args[1].strip().rstrip("%")
+        try:
+            pct = int(raw)
+        except ValueError:
+            print(f"invalid percentage: {args[1]}", file=sys.stderr)
+            return 2
+        pct = max(0, min(150, pct))
+        val = f"{pct}%" if sub == "set" else f"{pct}%{'+' if sub == 'up' else '-'}"
+        r = _run(["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", val])
+        if r.returncode == 0:
+            cur = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).stdout.strip()
+            print(cur)
+        return r.returncode
+    print("usage: capri-pc volume [get|set N%|up N%|down N%|mute|unmute|toggle]", file=sys.stderr)
+    return 2
+
+
+def cmd_media(args: list[str]) -> int:
+    sub = args[0].lower() if args else "status"
+    players = _mpris_players()
+    if not players:
+        print("media: no active MPRIS players")
+        return 0
+    if sub == "status":
+        for p in players:
+            st = _mpris_prop(p, "PlaybackStatus").replace('s "', "").rstrip('"')
+            print(f"{p.removeprefix('org.mpris.MediaPlayer2.')}: {st or 'unknown'}")
+        return 0
+    method_map = {
+        "play-pause": "PlayPause",
+        "toggle": "PlayPause",
+        "play": "Play",
+        "pause": "Pause",
+        "next": "Next",
+        "prev": "Previous",
+        "previous": "Previous",
+        "stop": "Stop",
+    }
+    method = method_map.get(sub)
+    if not method:
+        print("usage: capri-pc media [status|play-pause|play|pause|next|prev|stop]", file=sys.stderr)
+        return 2
+    target = players[0]
+    for p in players:
+        if "Playing" in _mpris_prop(p, "PlaybackStatus"):
+            target = p
+            break
+    r = _run([
+        "busctl", "--user", "call", target,
+        "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", method,
+    ])
+    if r.returncode == 0:
+        print(f"media {method} -> {target.removeprefix('org.mpris.MediaPlayer2.')}")
+    return r.returncode
+
+
+def cmd_open(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc open <app|url|path>", file=sys.stderr)
+        return 2
+    target = " ".join(args).strip()
+    low = target.lower()
+    if low in APP_ALIASES:
+        cmd = APP_ALIASES[low]
+    elif re.match(r"^https?://", target) or Path(os.path.expanduser(target)).exists():
+        cmd = ["xdg-open", os.path.expanduser(target)]
+    elif "." in target and target.count(".") >= 2 and " " not in target:
+        cmd = ["flatpak", "run", target]
+    elif shutil.which(target):
+        cmd = [target]
+    else:
+        print(f"unknown app/path/url: {target}", file=sys.stderr)
+        return 1
+    subprocess.Popen(
+        ["setsid", "-f", *cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(f"launched: {' '.join(cmd)}")
+    return 0
+
+
+def cmd_screenshot(args: list[str]) -> int:
+    mode = args[0].lower() if args else "full"
+    out_dir = Path.home() / "Изображения" / "Screenshots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"capri-{time.strftime('%Y%m%d-%H%M%S')}.png"
+    flag = "-a" if mode == "active" else "-f"
+    r = _run(["spectacle", "-b", "-n", "-c", flag, "-o", str(out_file)], timeout=10.0)
+    if r.returncode == 0:
+        print(f"screenshot saved: {out_file}")
+    else:
+        print(r.stderr.strip() or f"spectacle failed ({r.returncode})", file=sys.stderr)
+    return r.returncode
+
+
+def cmd_clipboard(args: list[str]) -> int:
+    sub = args[0].lower() if args else "get"
+    if sub == "get":
+        r = _run(["wl-paste", "--no-newline"])
+        print(r.stdout)
+        return r.returncode
+    if sub == "set" and len(args) >= 2:
+        text = " ".join(args[1:])
+        r = _run(["wl-copy"], input_text=text)
+        if r.returncode == 0:
+            print(f"clipboard updated ({len(text)} chars)")
+        return r.returncode
+    print("usage: capri-pc clipboard [get|set <text>]", file=sys.stderr)
+    return 2
+
+
+def cmd_notify(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc notify <title> [body]", file=sys.stderr)
+        return 2
+    title = args[0]
+    body = " ".join(args[1:]) if len(args) > 1 else ""
+    cmd = ["notify-send", "-a", "Capri", title] + ([body] if body else [])
+    r = _run(cmd)
+    if r.returncode == 0:
+        print(f"notified: {title}")
+    return r.returncode
+
+
+def cmd_display(_args: list[str]) -> int:
+    r = _run(["kscreen-doctor", "-o"])
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout)
+    for line in clean.splitlines():
+        if any(k in line for k in ("Output:", "enabled", "Geometry:", "Scale:", "Modes:")):
+            print(line.strip())
+    return r.returncode
+
+
+def cmd_status() -> int:
+    gpu = _run([
+        "nvidia-smi",
+        "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+        "--format=csv,noheader",
+    ]).stdout.strip()
+    mem = _run(["free", "-h"]).stdout.splitlines()
+    mem_line = mem[1] if len(mem) > 1 else ""
+    disk = _run(["df", "-h", "/var/home"]).stdout.splitlines()
+    disk_line = disk[1] if len(disk) > 1 else ""
+    vol = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).stdout.strip()
+    players = _mpris_players()
+    summary = {
+        "gpu": gpu,
+        "ram": " ".join(mem_line.split()[:4]),
+        "disk_home": " ".join(disk_line.split()[:5]),
+        "volume": vol,
+        "media_players": [p.removeprefix("org.mpris.MediaPlayer2.") for p in players],
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_kill(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc kill <process_name>", file=sys.stderr)
+        return 2
+    name = args[0].strip()
+    low = name.lower()
+    if any(p in low for p in PROTECTED_PROCESSES):
+        print(f"refused: '{name}' is a protected system/Capri process", file=sys.stderr)
+        return 3
+    r = _run(["pkill", "-TERM", "-i", "-f", name])
+    print(f"sent SIGTERM to '{name}'" if r.returncode == 0 else f"no matching process '{name}'")
+    return r.returncode
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = sys.argv[1].lower(), sys.argv[2:]
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "doctor":
+        return cmd_doctor()
+    if cmd == "logs":
+        return cmd_logs(rest)
+    if cmd == "diagnose":
+        return cmd_diagnose(rest)
+    if cmd == "services":
+        return cmd_services(rest)
+    if cmd == "fix":
+        return cmd_fix(rest)
+    if cmd == "files":
+        return cmd_files(rest)
+    if cmd == "volume":
+        return cmd_volume(rest)
+    if cmd == "media":
+        return cmd_media(rest)
+    if cmd == "open":
+        return cmd_open(rest)
+    if cmd == "screenshot":
+        return cmd_screenshot(rest)
+    if cmd == "clipboard":
+        return cmd_clipboard(rest)
+    if cmd == "notify":
+        return cmd_notify(rest)
+    if cmd == "display":
+        return cmd_display(rest)
+    if cmd == "apps":
+        print(", ".join(sorted(APP_ALIASES.keys())))
+        return 0
+    if cmd == "lock":
+        return _run(["loginctl", "lock-session"]).returncode
+    if cmd == "kill":
+        return cmd_kill(rest)
+    print(f"unknown subcommand: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

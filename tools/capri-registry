@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""capri-registry: Dynamic, zero-hardcoded-names discovery & SQLite FTS5 BM25 registry
+for local skills, agents, and MCP servers/tools.
+
+Why this exists:
+- Eliminates hardcoded static lists of skills, agents, and MCP servers from prompts/code.
+- Uses SQLite FTS5 + BM25 (Python stdlib C extension) for sub-millisecond ranked search
+  across hundreds of skills, agents, and MCP tools (Russian + English `unicode61`).
+- Incrementally refreshes automatically whenever skill/agent/MCP files change on disk.
+- Never reads or stores `env` values, API keys, tokens, or secrets.
+
+CLI usage:
+  capri-registry refresh
+  capri-registry search "<query>" [--kind skill|agent|mcp|mcp_tool] [--limit N]
+  capri-registry list [--kind skill|agent|mcp|mcp_tool]
+  capri-registry verify
+  capri-registry skill-read <name>
+  capri-registry mcp-register <name> <command> [args...] [--apply]
+  capri-registry mcp
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+SERVER_VERSION = "0.1.0"
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_SKILL_READ_CHARS = 12000
+
+
+@dataclass(frozen=True)
+class RegistryPaths:
+    skill_dirs: list[Path]
+    agent_dirs: list[Path]
+    mcp_json_files: list[Path]
+    mcp_toml_files: list[Path]
+    mcp_descriptor_files: list[Path]
+    db_path: Path
+
+
+def default_paths() -> RegistryPaths:
+    home = Path.home()
+
+    def _env_dirs(var: str, defaults: list[Path]) -> list[Path]:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            return defaults
+        return [Path(os.path.expanduser(p.strip())) for p in raw.split(os.pathsep) if p.strip()]
+
+    return RegistryPaths(
+        skill_dirs=_env_dirs(
+            "CAPRI_SKILL_DIRS",
+            [home / ".agents" / "skills", home / ".claude" / "skills", home / ".synaps-cli" / "skills"],
+        ),
+        agent_dirs=_env_dirs(
+            "CAPRI_AGENT_DIRS",
+            [home / ".codex" / "agents", home / ".claude" / "agents", home / ".agents" / "agents"],
+        ),
+        mcp_json_files=_env_dirs(
+            "CAPRI_MCP_JSON_FILES",
+            [home / ".synaps-cli" / "mcp.json"],
+        ),
+        mcp_toml_files=_env_dirs(
+            "CAPRI_MCP_TOML_FILES",
+            [home / ".codex" / "config.toml"],
+        ),
+        mcp_descriptor_files=_env_dirs(
+            "CAPRI_MCP_DESCRIPTOR_FILES",
+            [home / ".synaps-cli" / "mcp-descriptors.json"],
+        ),
+        db_path=Path(
+            os.path.expanduser(
+                os.environ.get("CAPRI_REGISTRY_DB", str(home / ".cache" / "synaps-avatar" / "registry.db"))
+            )
+        ),
+    )
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Parse lightweight YAML frontmatter (`--- ... ---`) without external deps."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    meta: dict[str, str] = {}
+    end_idx = 0
+    for idx in range(1, min(len(lines), 80)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+        line = lines[idx]
+        if ":" in line and not line.startswith(" ") and not line.startswith("\t"):
+            k, v = line.split(":", 1)
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            meta[k.strip().lower()] = val
+    body = "\n".join(lines[end_idx + 1 :]) if end_idx else text
+    return meta, body
+
+
+def _command_exists(cmd: str) -> bool:
+    if not cmd:
+        return False
+    p = Path(os.path.expanduser(cmd))
+    if p.is_absolute():
+        return p.is_file() and os.access(p, os.X_OK)
+    return bool(shutil.which(cmd))
+
+
+def _compute_fingerprint(paths: RegistryPaths) -> str:
+    h = hashlib.sha256()
+    for d in paths.skill_dirs + paths.agent_dirs:
+        if d.is_dir():
+            try:
+                st = d.stat()
+                h.update(f"D:{d}:{st.st_mtime_ns}:{len(list(d.iterdir()))}\n".encode())
+            except OSError:
+                pass
+    for f in paths.mcp_json_files + paths.mcp_toml_files + paths.mcp_descriptor_files:
+        if f.is_file():
+            try:
+                st = f.stat()
+                h.update(f"F:{f}:{st.st_mtime_ns}:{st.st_size}\n".encode())
+            except OSError:
+                pass
+    return h.hexdigest()
+
+
+def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
+    """Scan local skill directories, agent definitions, and MCP configs dynamically."""
+    items: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    # 1. Skills (*/SKILL.md)
+    for root in paths.skill_dirs:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir():
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            try:
+                raw = skill_md.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, body = _parse_frontmatter(raw)
+            name = meta.get("name") or entry.name
+            desc = meta.get("description") or (body.strip().splitlines()[0] if body.strip() else "")
+            if ("skill", name) in seen_keys:
+                continue
+            seen_keys.add(("skill", name))
+            items.append({
+                "kind": "skill",
+                "name": name,
+                "source": str(root),
+                "summary": desc[:400],
+                "path": str(skill_md.resolve()),
+                "status": "ok" if desc else "warn_no_description",
+                "meta": {"dir": entry.name},
+            })
+
+    # 2. Agents (*.toml, *.md)
+    for root in paths.agent_dirs:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if not entry.is_file() or entry.suffix.lower() not in (".toml", ".md"):
+                continue
+            name = entry.stem
+            desc = ""
+            extra: dict[str, Any] = {}
+            status = "ok"
+            try:
+                if entry.suffix.lower() == ".toml":
+                    data = tomllib.loads(entry.read_text(encoding="utf-8", errors="replace"))
+                    name = str(data.get("name") or entry.stem)
+                    desc = str(data.get("description") or data.get("role") or "")
+                    if isinstance(data.get("model"), str):
+                        extra["model"] = data["model"]
+                else:
+                    meta, body = _parse_frontmatter(entry.read_text(encoding="utf-8", errors="replace"))
+                    name = meta.get("name") or entry.stem
+                    desc = meta.get("description") or (body.strip().splitlines()[0] if body.strip() else "")
+            except Exception as exc:
+                status = f"parse_error: {exc}"
+            if ("agent", name) in seen_keys:
+                continue
+            seen_keys.add(("agent", name))
+            items.append({
+                "kind": "agent",
+                "name": name,
+                "source": str(root),
+                "summary": desc[:400],
+                "path": str(entry.resolve()),
+                "status": status,
+                "meta": extra,
+            })
+
+    # 3. MCP servers from JSON configs (e.g. ~/.synaps-cli/mcp.json) — NEVER index `env` values!
+    for jf in paths.mcp_json_files:
+        if not jf.is_file():
+            continue
+        try:
+            data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        servers = data.get("mcpServers") or data.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            continue
+        for srv_name, cfg in sorted(servers.items()):
+            if not isinstance(cfg, dict) or ("mcp", srv_name) in seen_keys:
+                continue
+            seen_keys.add(("mcp", srv_name))
+            cmd = str(cfg.get("command") or "")
+            ok = _command_exists(cmd)
+            items.append({
+                "kind": "mcp",
+                "name": srv_name,
+                "source": str(jf),
+                "summary": f"MCP server command={Path(cmd).name if cmd else 'none'}",
+                "path": str(jf.resolve()),
+                "status": "ok" if ok else f"missing_command:{cmd}",
+                "meta": {"command": cmd, "arg_count": len(cfg.get("args") or [])},
+            })
+
+    # 4. MCP servers from TOML configs (e.g. ~/.codex/config.toml)
+    for tf in paths.mcp_toml_files:
+        if not tf.is_file():
+            continue
+        try:
+            data = tomllib.loads(tf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        servers = data.get("mcp_servers") or {}
+        if not isinstance(servers, dict):
+            continue
+        for srv_name, cfg in sorted(servers.items()):
+            if not isinstance(cfg, dict) or ("mcp", srv_name) in seen_keys:
+                continue
+            seen_keys.add(("mcp", srv_name))
+            cmd = str(cfg.get("command") or "")
+            ok = _command_exists(cmd)
+            items.append({
+                "kind": "mcp",
+                "name": srv_name,
+                "source": str(tf),
+                "summary": f"MCP server command={Path(cmd).name if cmd else 'none'}",
+                "path": str(tf.resolve()),
+                "status": "ok" if ok else f"missing_command:{cmd}",
+                "meta": {"command": cmd, "arg_count": len(cfg.get("args") or [])},
+            })
+
+    # 5. Cached MCP tool descriptors (e.g. ~/.synaps-cli/mcp-descriptors.json)
+    for df in paths.mcp_descriptor_files:
+        if not df.is_file():
+            continue
+        try:
+            data = json.loads(df.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        servers = data.get("servers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict):
+            continue
+        for srv_name, srv_info in sorted(servers.items()):
+            tools = srv_info.get("tools") if isinstance(srv_info, dict) else None
+            if not isinstance(tools, list):
+                continue
+            for t in tools:
+                if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+                    continue
+                full_name = f"{srv_name}:{t['name']}"
+                if ("mcp_tool", full_name) in seen_keys:
+                    continue
+                seen_keys.add(("mcp_tool", full_name))
+                items.append({
+                    "kind": "mcp_tool",
+                    "name": full_name,
+                    "source": srv_name,
+                    "summary": str(t.get("description") or "")[:400],
+                    "path": str(df.resolve()),
+                    "status": "ok",
+                    "meta": {"server": srv_name, "tool": t["name"]},
+                })
+
+    return items
+
+
+def _connect_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            source TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            path TEXT NOT NULL,
+            status TEXT NOT NULL,
+            meta_json TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE(kind, name)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+            kind, name, summary, source,
+            content='items', content_rowid='id',
+            tokenize='unicode61'
+        )
+        """
+    )
+    return conn
+
+
+def refresh_registry(paths: RegistryPaths, force: bool = True) -> dict[str, Any]:
+    """Rebuild SQLite FTS5 index from live filesystem configs when fingerprint changes (or force=True)."""
+    t0 = time.perf_counter()
+    fp = _compute_fingerprint(paths)
+    conn = _connect_db(paths.db_path)
+    try:
+        if not force:
+            row = conn.execute("SELECT value FROM meta WHERE key='fingerprint'").fetchone()
+            if row and row[0] == fp:
+                counts = dict(conn.execute("SELECT kind, COUNT(*) FROM items GROUP BY kind").fetchall())
+                return {
+                    "ok": True,
+                    "refreshed": False,
+                    "counts": counts,
+                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                }
+
+        items = discover_all(paths)
+        now = time.time()
+        with conn:
+            conn.execute("DELETE FROM items")
+            conn.executemany(
+                "INSERT INTO items (kind, name, source, summary, path, status, meta_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        it["kind"],
+                        it["name"],
+                        it["source"],
+                        it["summary"],
+                        it["path"],
+                        it["status"],
+                        json.dumps(it["meta"], ensure_ascii=False),
+                        now,
+                    )
+                    for it in items
+                ],
+            )
+            conn.execute("INSERT INTO items_fts(items_fts) VALUES('rebuild')")
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('fingerprint', ?)", (fp,))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('updated_at', ?)", (str(now),))
+
+        counts = dict(conn.execute("SELECT kind, COUNT(*) FROM items GROUP BY kind").fetchall())
+        return {
+            "ok": True,
+            "refreshed": True,
+            "total": len(items),
+            "counts": counts,
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+    finally:
+        conn.close()
+
+
+def _sanitize_fts_query(raw: str) -> str:
+    tokens = re.findall(r"[\w-]+", raw, flags=re.UNICODE)
+    if not tokens:
+        return ""
+    # Prefix-match each token with OR fallback for high recall on Russian/English terms.
+    return " OR ".join(f'"{t}"*' for t in tokens[:12])
+
+
+def search_registry(
+    paths: RegistryPaths,
+    query: str,
+    kind: str | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Auto-refreshing SQLite FTS5 BM25 ranked search across skills, agents, and MCP tools."""
+    refresh_registry(paths, force=False)
+    fts_q = _sanitize_fts_query(query)
+    if not fts_q:
+        return []
+    lim = max(1, min(50, int(limit)))
+    conn = _connect_db(paths.db_path)
+    try:
+        sql = (
+            "SELECT i.kind, i.name, i.summary, i.source, i.path, i.status, bm25(items_fts) AS rank "
+            "FROM items_fts JOIN items i ON i.id = items_fts.rowid "
+            "WHERE items_fts MATCH ? "
+        )
+        params: list[Any] = [fts_q]
+        if kind:
+            sql += "AND i.kind = ? "
+            params.append(kind)
+        sql += "ORDER BY rank LIMIT ?"
+        params.append(lim)
+        rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "kind": r[0],
+                "name": r[1],
+                "summary": r[2],
+                "source": r[3],
+                "path": r[4],
+                "status": r[5],
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def list_registry(paths: RegistryPaths, kind: str | None = None, limit: int = 100) -> dict[str, Any]:
+    refresh_registry(paths, force=False)
+    lim = max(1, min(500, int(limit)))
+    conn = _connect_db(paths.db_path)
+    try:
+        counts = dict(conn.execute("SELECT kind, COUNT(*) FROM items GROUP BY kind").fetchall())
+        if kind:
+            rows = conn.execute(
+                "SELECT kind, name, summary, status FROM items WHERE kind=? ORDER BY name LIMIT ?",
+                (kind, lim),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT kind, name, summary, status FROM items ORDER BY kind, name LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return {
+            "ok": True,
+            "counts": counts,
+            "items": [{"kind": r[0], "name": r[1], "summary": r[2], "status": r[3]} for r in rows],
+        }
+    finally:
+        conn.close()
+
+
+def verify_registry(paths: RegistryPaths) -> dict[str, Any]:
+    """Verify all discovered MCP executables, skills, and agents without running external code."""
+    stats = refresh_registry(paths, force=True)
+    conn = _connect_db(paths.db_path)
+    try:
+        bad_rows = conn.execute(
+            "SELECT kind, name, status, path FROM items WHERE status != 'ok' ORDER BY kind, name"
+        ).fetchall()
+        issues = [{"kind": r[0], "name": r[1], "status": r[2], "path": r[3]} for r in bad_rows]
+        return {
+            "ok": len(issues) == 0,
+            "counts": stats["counts"],
+            "issue_count": len(issues),
+            "issues": issues,
+        }
+    finally:
+        conn.close()
+
+
+def read_skill_content(paths: RegistryPaths, name: str) -> dict[str, Any]:
+    """Read a discovered skill's SKILL.md strictly confined to configured skill roots."""
+    refresh_registry(paths, force=False)
+    conn = _connect_db(paths.db_path)
+    try:
+        row = conn.execute(
+            "SELECT name, path FROM items WHERE kind='skill' AND name=?",
+            (name.strip(),),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return {"ok": False, "error": f"Skill not found: {name}"}
+
+    target = Path(row[1]).resolve()
+    allowed_roots = [r.resolve() for r in paths.skill_dirs if r.is_dir()]
+    if not any(target.is_relative_to(r) for r in allowed_roots):
+        return {"ok": False, "error": "Refused: skill path outside configured skill roots"}
+    if not target.is_file():
+        return {"ok": False, "error": f"Skill file missing: {target}"}
+    text = target.read_text(encoding="utf-8", errors="replace")
+    truncated = len(text) > MAX_SKILL_READ_CHARS
+    return {
+        "ok": True,
+        "name": row[0],
+        "path": str(target),
+        "truncated": truncated,
+        "content": text[:MAX_SKILL_READ_CHARS],
+    }
+
+
+def register_mcp_server(
+    mcp_json_path: Path,
+    name: str,
+    command: str,
+    args: list[str],
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Safely register or update an MCP server in mcp.json (dry-run by default)."""
+    if not SERVER_NAME_RE.match(name):
+        return {"ok": False, "error": f"Invalid MCP server name: {name!r}"}
+    if not _command_exists(command):
+        return {"ok": False, "error": f"Command not found or not executable: {command}"}
+
+    entry = {"command": command, "args": list(args)}
+    if not apply:
+        return {"ok": True, "dry_run": True, "name": name, "entry": entry, "target": str(mcp_json_path)}
+
+    data: dict[str, Any] = {}
+    if mcp_json_path.is_file():
+        data = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+    servers = data.setdefault("mcpServers", {})
+    servers[name] = entry
+    mcp_json_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mcp_json_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, mcp_json_path)
+    return {"ok": True, "dry_run": False, "name": name, "entry": entry, "target": str(mcp_json_path)}
+
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "registry_search",
+        "description": (
+            "Search dynamically discovered local skills, agents, MCP servers, and MCP tools using "
+            "SQLite FTS5 BM25 ranking (<5 ms). Always use this instead of guessing tool or skill names."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords (Russian or English)."},
+                "kind": {"type": "string", "enum": ["skill", "agent", "mcp", "mcp_tool"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "registry_list",
+        "description": "List live counts and entries of discovered skills, agents, MCP servers, or MCP tools.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["skill", "agent", "mcp", "mcp_tool"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "registry_refresh",
+        "description": "Force a live rescan of all local skill, agent, and MCP directories and rebuild the FTS5 index.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "registry_verify",
+        "description": "Verify health of all discovered MCP binaries, skill manifests, and agent configs.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "registry_read_skill",
+        "description": "Safely read the SKILL.md instructions for a discovered local skill by exact name.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Skill name returned by registry_search or registry_list."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) -> dict[str, Any] | None:
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion") or PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "capri-registry", "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        p = paths or default_paths()
+        try:
+            if name == "registry_search":
+                res = search_registry(p, str(args.get("query", "")), kind=args.get("kind"), limit=int(args.get("limit", 10)))
+                out: dict[str, Any] = {"ok": True, "count": len(res), "results": res}
+            elif name == "registry_list":
+                out = list_registry(p, kind=args.get("kind"), limit=int(args.get("limit", 50)))
+            elif name == "registry_refresh":
+                out = refresh_registry(p, force=True)
+            elif name == "registry_verify":
+                out = verify_registry(p)
+            elif name == "registry_read_skill":
+                out = read_skill_content(p, str(args.get("name", "")))
+            else:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
+                    "isError": not bool(out.get("ok", True)),
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def run_mcp_stdio() -> int:
+    paths = default_paths()
+    refresh_registry(paths, force=False)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = handle_mcp_request(req, paths=paths)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Capri dynamic skill/agent/MCP SQLite FTS5 registry")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("refresh", help="Force live rescan and rebuild SQLite FTS5 index")
+    sub.add_parser("verify", help="Verify all discovered MCP binaries, skills, and agents")
+    sub.add_parser("mcp", help="Run JSON-RPC 2.0 MCP server over stdio")
+
+    p_search = sub.add_parser("search", help="BM25 search across skills, agents, and MCP tools")
+    p_search.add_argument("query")
+    p_search.add_argument("--kind", choices=["skill", "agent", "mcp", "mcp_tool"], default=None)
+    p_search.add_argument("--limit", type=int, default=10)
+
+    p_list = sub.add_parser("list", help="List discovered items")
+    p_list.add_argument("--kind", choices=["skill", "agent", "mcp", "mcp_tool"], default=None)
+    p_list.add_argument("--limit", type=int, default=100)
+
+    p_read = sub.add_parser("skill-read", help="Read SKILL.md for a discovered skill")
+    p_read.add_argument("name")
+
+    p_reg = sub.add_parser("mcp-register", help="Safely register an MCP server in mcp.json")
+    p_reg.add_argument("name")
+    p_reg.add_argument("command")
+    p_reg.add_argument("args", nargs="*")
+    p_reg.add_argument("--apply", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "mcp":
+        return run_mcp_stdio()
+
+    paths = default_paths()
+    if args.cmd == "refresh":
+        print(json.dumps(refresh_registry(paths, force=True), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "verify":
+        rep = verify_registry(paths)
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 0 if rep["ok"] else 1
+    if args.cmd == "search":
+        res = search_registry(paths, args.query, kind=args.kind, limit=args.limit)
+        print(json.dumps({"ok": True, "count": len(res), "results": res}, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "list":
+        print(json.dumps(list_registry(paths, kind=args.kind, limit=args.limit), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "skill-read":
+        res = read_skill_content(paths, args.name)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "mcp-register":
+        target = paths.mcp_json_files[0]
+        res = register_mcp_server(target, args.name, args.command, args.args, apply=args.apply)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

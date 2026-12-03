@@ -336,6 +336,21 @@ class CapriVisionTests(unittest.TestCase):
             self.assertEqual(r2["text"], "Build passed")
             self.assertEqual(fake_eng.call_count, 1)
 
+    def test_decode_kwin_raw_buffer_handles_rgba_and_bgra_formats(self) -> None:
+        # 2x2 red pixel in RGBA (fmt=18)
+        raw_rgba = bytes([255, 10, 20, 255] * 4)
+        img_rgba = self.mod.decode_kwin_raw_buffer(raw_rgba, 2, 2, 8, 18)
+        self.assertEqual(img_rgba.mode, "RGB")
+        self.assertEqual(img_rgba.getpixel((0, 0)), (255, 10, 20))
+
+        # 2x2 blue-first BGRA (fmt=6 -> QImage::Format_ARGB32_Premultiplied)
+        raw_bgra = bytes([20, 10, 255, 255] * 4)
+        img_bgra = self.mod.decode_kwin_raw_buffer(raw_bgra, 2, 2, 8, 6)
+        self.assertEqual(img_bgra.getpixel((0, 0)), (255, 10, 20))
+
+        with self.assertRaises(ValueError):
+            self.mod.decode_kwin_raw_buffer(b"short", 4, 4, 16, 18)
+
 
 if __name__ == "__main__":
     unittest.main()

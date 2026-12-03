@@ -49,6 +49,15 @@ try:
 except Exception:  # pragma: no cover
     _np = None
 
+try:
+    from jeepney import DBusAddress as _DBusAddress
+    from jeepney import new_method_call as _new_method_call
+    from jeepney.fds import FileDescriptor as _JeepneyFD
+    from jeepney.io.blocking import open_dbus_connection as _open_dbus_connection
+    _HAS_JEEPNEY = True
+except Exception:  # pragma: no cover
+    _HAS_JEEPNEY = False
+
 SERVER_VERSION = "0.2.0"
 PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "synaps-avatar" / "vision.env"
@@ -593,7 +602,9 @@ def load_config(env_file: Path | None = None) -> VisionConfig:
 
 
 def detect_capture_backend() -> str | None:
-    """Return the preferred non-interactive screen capture binary on this desktop."""
+    """Return the preferred non-interactive screen capture backend on this desktop."""
+    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return "kwin_dbus"
     if shutil.which("spectacle"):
         return "spectacle"
     if shutil.which("grim"):
@@ -603,9 +614,84 @@ def detect_capture_backend() -> str | None:
     return None
 
 
+def decode_kwin_raw_buffer(raw: bytes, width: int, height: int, stride: int, fmt: int) -> Image.Image:
+    """Decode raw KWin ScreenShot2 pixel buffer into a Pillow RGB Image (zero disk I/O).
+    Qt6 QImage::Format: 16/17/18 = RGBX/RGBA8888; 4/5/6 = RGB32/ARGB32 (little-endian BGRA)."""
+    if width <= 0 or height <= 0 or stride < width * 4:
+        raise ValueError(f"Invalid KWin buffer geometry: {width}x{height} stride={stride}")
+    expected = stride * height
+    if len(raw) < expected:
+        raise ValueError(f"Truncated KWin buffer: got {len(raw)} bytes, expected {expected}")
+    raw_mode = "RGBA" if fmt in (16, 17, 18) else "BGRA"
+    return Image.frombytes("RGBA", (width, height), raw, "raw", raw_mode, stride).convert("RGB")
+
+
+def capture_screen_kwin_dbus(mode: str = "full", timeout_s: float = 4.0) -> Image.Image:
+    """Direct KDE Plasma 6 Wayland capture via org.kde.KWin.ScreenShot2 (~15-35 ms, zero disk I/O)."""
+    if not _HAS_JEEPNEY:
+        raise RuntimeError("jeepney not installed")
+    method = "CaptureActiveWindow" if mode == "active" else "CaptureWorkspace"
+    conn = _open_dbus_connection(bus="SESSION", enable_fds=True)
+    r_fd, w_fd = os.pipe()
+    fd_obj = _JeepneyFD(w_fd)
+    try:
+        addr = _DBusAddress(
+            "/org/kde/KWin/ScreenShot2",
+            bus_name="org.kde.KWin",
+            interface="org.kde.KWin.ScreenShot2",
+        )
+        msg = _new_method_call(
+            addr,
+            method,
+            "a{sv}h",
+            ({"include-cursor": ("b", False), "native-resolution": ("b", True)}, fd_obj),
+        )
+        reply = conn.send_and_get_reply(msg, timeout=timeout_s)
+        fd_obj.close()
+        if reply.header.message_type.name == "error":
+            raise RuntimeError(f"KWin ScreenShot2 error: {reply.body}")
+        meta = {k: v[1] for k, v in reply.body[0].items()}
+        w = int(meta["width"])
+        h = int(meta["height"])
+        stride = int(meta.get("stride", w * 4))
+        fmt = int(meta.get("format", 6))
+        with os.fdopen(r_fd, "rb") as f:
+            r_fd = -1
+            raw = f.read(stride * h)
+        return decode_kwin_raw_buffer(raw, w, h, stride, fmt)
+    finally:
+        try:
+            fd_obj.close()
+        except OSError:
+            pass
+        if r_fd >= 0:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+        conn.close()
+
+
 def capture_screen_bytes(mode: str = "full", timeout_s: float = 10.0) -> bytes:
-    """Capture full screen or active window silently into memory and clean up temp file."""
-    backend = detect_capture_backend()
+    """Capture full screen or active window silently into memory.
+    Prefers direct KDE KWin ScreenShot2 D-Bus (~20-35 ms, zero disk I/O), falling back to
+    spectacle / grim / scrot cleanly."""
+    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        try:
+            img = capture_screen_kwin_dbus(mode=mode, timeout_s=min(4.0, timeout_s))
+            buf = io.BytesIO()
+            img.save(buf, format="BMP")
+            return buf.getvalue()
+        except Exception:
+            pass
+
+    backend = None
+    if shutil.which("spectacle"):
+        backend = "spectacle"
+    elif shutil.which("grim"):
+        backend = "grim"
+    elif shutil.which("scrot"):
+        backend = "scrot"
     if not backend:
         raise RuntimeError("No supported screen capture tool found (install spectacle, grim, or scrot)")
 

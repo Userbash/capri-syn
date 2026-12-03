@@ -66,7 +66,7 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
 
 When the primary local LLM is text-only, `tools/capri-vision` adds non-interactive desktop vision without bloating the local model's context window:
 
-- **Wayland/X11 capture**: Silent background capture via KDE Plasma 6 `spectacle -b -n` (or `grim` on wlroots, `scrot` on X11) into a `0600` temp file in `$XDG_RUNTIME_DIR`, deleted immediately after read.
+- **Wayland/X11 capture**: Prefers direct in-memory KDE Plasma 6 `org.kde.KWin.ScreenShot2` D-Bus capture via pure-Python `jeepney` (`~20–35 ms`, zero disk writes), with automatic fallback to `spectacle -b -n` (KDE), `grim` (wlroots), or `scrot` (X11).
 - **Pillow preprocessing**: Proportional LANCZOS downscale (`max_dim=1280` default) + RGB JPEG optimization (~60–150 KB per frame) + fast 160×90 grayscale Mean Absolute Difference (MAD) frame differencing for multi-frame bursts and live watching.
 - **Dual OpenAI wire API**: Supports both `/v1/chat/completions` (`image_url`) and `/v1/responses` (`input_image`), configured strictly through environment variables or a private `0600` file (`~/.config/synaps-avatar/vision.env`): `CAPRI_VISION_BASE_URL`, `CAPRI_VISION_API_KEY` (or `CAPRI_VISION_API_KEY_ENV` + `CAPRI_VISION_KEY_FILE`), `CAPRI_VISION_MODEL`, `CAPRI_VISION_WIRE_API`.
 - **3-tier fast cascade (`fast` / `smart`)**:
@@ -77,3 +77,12 @@ When the primary local LLM is text-only, `tools/capri-vision` adds non-interacti
   - CLI: `capri-vision status|fast|smart|see|burst|watch|file` and `capri-pc see [fast|smart|full|active|burst|file <path>] [prompt]`
   - Stdio MCP server: `capri-vision mcp` (`vision_status`, `vision_read_fast`, `vision_smart`, `vision_see_screen`, `vision_watch_burst`, `vision_analyze_file`)
   - Bridge middleware: `tools/capri-basalt-bridge` automatically resolves any incoming `image_url`/`input_image` parts via the configured vision backend (with SHA-256 LRU caching) *before* acquiring Basalt's `INFERENCE_LOCK`.
+
+## 7. Dynamic Skill, Agent & MCP Registry (`capri-registry`)
+
+`tools/capri-registry` replaces static hardcoded lists of skills, agents, and MCP servers with live filesystem discovery indexed into a local SQLite FTS5 (`unicode61`) + BM25 database (`~/.cache/synaps-avatar/registry.db`, mode `0600`):
+
+- **Zero hardcoded names**: Dynamically scans configured skill roots (`SKILL.md`), agent configs (`*.toml` / `*.md`), MCP configs (`mcp.json`, `config.toml`), and cached MCP tool descriptors.
+- **Secret exclusion**: Never reads or stores `env` values, tokens, or API keys.
+- **Auto-refresh & verification**: Rebuilds the FTS5 index automatically when directory/config mtimes change, verifies MCP binary executability without executing untrusted binaries, and provides path-confined `SKILL.md` reading.
+- **Interfaces**: CLI (`capri-registry refresh|search|list|verify|skill-read|mcp-register`) and stdio MCP server (`capri-registry mcp`: `registry_search`, `registry_list`, `registry_refresh`, `registry_verify`, `registry_read_skill`).

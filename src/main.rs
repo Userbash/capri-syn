@@ -191,11 +191,12 @@ fn set_edit(pair: &str) -> Result<settings::Edit> {
     })
 }
 
-/// `--set session.model=`: one word (as `[session] model` takes it) that Synaps routes to a
+/// `--set session.model=`: a model name (as `[session] model` takes it; `local/<name>` may
+/// include internal ASCII spaces for Basalt/LM Studio GGUF IDs) that Synaps routes to a
 /// provider it has (`provider::of`): `claude-…`, `<provider>/<model>`, `local/<name>`.
 fn session_model(value: &str) -> Result<String> {
     let m = value.trim();
-    anyhow::ensure!(!m.is_empty() && !m.chars().any(|c| c.is_whitespace() || c.is_control()), "--set session.model: a model, one word, not `{}`", m.escape_debug());
+    anyhow::ensure!(settings::valid_model_name(m), "--set session.model: invalid model name `{}`", m.escape_debug());
     anyhow::ensure!(provider::of(m).is_some(), "--set session.model: Synaps has no provider for `{m}` (claude-..., <provider>/<model> or local/<name>)");
     Ok(m.to_string())
 }

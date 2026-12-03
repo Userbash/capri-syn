@@ -2067,8 +2067,9 @@ has_brain() {
     [ -s "$h/auth.json" ] || grep -Eq '^\s*model\s*=\s*"?local/' "$h/config" "$CONF/synaps-avatar/settings.toml" 2>/dev/null
 }
 
-# The model servers she can think with here: Ollama's (Synaps' default) and LM Studio's.
-SERVERS='Ollama|http://localhost:11434/v1|http://127.0.0.1:11434/v1/models
+# The model servers she can think with here: Basalt (local GPU), Ollama (Synaps' default), and LM Studio.
+SERVERS='Basalt|http://127.0.0.1:8080/v1|http://127.0.0.1:8080/v1/models
+Ollama|http://localhost:11434/v1|http://127.0.0.1:11434/v1/models
 LM Studio|http://localhost:1234/v1|http://127.0.0.1:1234/v1/models'
 
 # Her brains here, "id|login|name|how|hint" a line: her own table (synaps-avatar --providers:
@@ -2086,10 +2087,10 @@ brains_here() {
         awk -F'\t' '($3 == "account" || $3 == "key") && $1 != "" && $2 != "" && $5 != "" && $6 != "" { print $1 "|" $2 "|" $5 "|" $6 "|" $7 }' || true)
 }
 
-# A model's id she lists and passes on (her --set, a command line): letters, digits and ._:/@+-
-# only (ASCII, whatever the locale).
+# A model's id she lists and passes on (her --set, a command line): letters, digits, ._:/@+-
+# and internal ASCII spaces (Basalt/LM Studio GGUF IDs) only.
 model_id() {
-    case $1 in '' | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@+-]*) return 1 ;; esac
+    case $1 in '' | ' '* | *' ' | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/@+' '-]*) return 1 ;; esac
 }
 
 # The models on this machine's servers, "server|url|model" a line (OpenAI's /v1/models, 2 s each,

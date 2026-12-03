@@ -1872,14 +1872,16 @@ pub enum Trouble {
     Swamped,
     /// The model can't be reached (network, timeout, a dropped stream).
     Offline,
-    /// Her local model's server isn't answering (`local/…`; `ollama`: on Ollama's port).
-    LocalDown { ollama: bool },
+    /// Her local model's server isn't answering (`local/…`; Ollama `:11434`, Basalt `:8080`, or other).
+    LocalDown { kind: crate::provider::LocalKind },
     /// Her local model isn't on its server (a 404 for `local/<model>`: Ollama hasn't pulled it).
     ModelMissing { model: String },
     /// Her local model's server refused the request (a 400): a model without tool calling
     /// (Ollama), or a context too small for her prompt (llama.cpp, LM Studio, vLLM). Ollama itself
     /// cuts an overlong prompt without a word: no error to name there.
     WrongModel,
+    /// Her session's prompt filled the model's context window (e.g. 64K on Basalt).
+    ContextFull,
 }
 
 /// The local server a `can't reach local endpoint at <url> — …` error names (Synaps' base URL
@@ -1967,12 +1969,16 @@ impl Trouble {
         }
         // `can't reach local endpoint at http://localhost:11434/v1/… — is Ollama/LM Studio running?`
         if m.contains("reach local endpoint") {
-            return Some(Trouble::LocalDown { ollama: m.contains(":11434/") });
+            let kind = local_tried(message).as_deref().map_or(crate::provider::LocalKind::Other, crate::provider::local_kind);
+            return Some(Trouble::LocalDown { kind });
         }
         if let Some(local) = model.and_then(|m| m.trim().strip_prefix("local/")) {
             // `provider request failed: 404 Not Found [not_found_error]` (Ollama: not pulled).
             if m.contains("request failed: 404") {
                 return Some(Trouble::ModelMissing { model: local.to_string() });
+            }
+            if any(&["exceeds the context window", "context_length_exceeded", "maximum context length"]) {
+                return Some(Trouble::ContextFull);
             }
             if m.contains("request failed: 400") {
                 return Some(Trouble::WrongModel);
@@ -2024,6 +2030,7 @@ impl Trouble {
             Trouble::LocalDown { .. } => "local_down",
             Trouble::ModelMissing { .. } => "model_missing",
             Trouble::WrongModel => "wrong_model",
+            Trouble::ContextFull => "context_full",
         }
     }
 
@@ -2055,8 +2062,9 @@ impl Trouble {
             Trouble::NotOnPlan => "That model isn't on your ChatGPT plan. Pick another in Settings ▸ Brain ▸ MODEL.".into(),
             Trouble::Swamped => "My model's swamped right now. Try me again in a minute.".into(),
             Trouble::Offline => "Can't reach my model. Check the connection, then ask me again.".into(),
-            Trouble::LocalDown { ollama: true } => "Ollama's not answering, so I've got no brain. Start Ollama, then ask me again.".into(),
-            Trouble::LocalDown { ollama: false } => "My local model's server isn't answering. Start it, then ask me again.".into(),
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Ollama } => "Ollama's not answering, so I've got no brain. Start Ollama, then ask me again.".into(),
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt } => "Basalt isn't answering, so I've got no brain. Start it, then ask me again:\n`basalt-worker start`".into(),
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Other } => "My local model's server isn't answering. Start it, then ask me again.".into(),
             Trouble::ModelMissing { model } => match model_word(model) {
                 // One made from a Modelfile, as the docs make `capri-qwen3` (a 16k context): `capri-`
                 // and no `:tag`. Anything else is a name Ollama's library has (`mistral`,
@@ -2066,6 +2074,7 @@ impl Trouble {
                 None => "My model isn't on my local server. Pull it there, then ask me again.".into(),
             },
             Trouble::WrongModel => "My local model turned that down. I need one with tool calling and a 16k+ context: set another ([session] model in my settings).".into(),
+            Trouble::ContextFull => "My context is full, choom. Compact it in my terminal, then ask me again:\n`synaps --attach capri`".into(),
         }
     }
 
@@ -2078,10 +2087,12 @@ impl Trouble {
             Trouble::NotOnPlan => "NOT ON YOUR PLAN",
             Trouble::Swamped => "MODEL BUSY",
             Trouble::Offline => "NO CONNECTION",
-            Trouble::LocalDown { ollama: true } => "OLLAMA IS OFF",
-            Trouble::LocalDown { ollama: false } => "LOCAL MODEL OFF",
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Ollama } => "OLLAMA IS OFF",
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt } => "BASALT IS OFF",
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Other } => "LOCAL MODEL OFF",
             Trouble::ModelMissing { .. } => "MODEL MISSING",
             Trouble::WrongModel => "WRONG MODEL",
+            Trouble::ContextFull => "CONTEXT FULL",
         }
     }
 
@@ -2094,6 +2105,7 @@ impl Trouble {
             Trouble::LocalDown { .. } => "once it's up, ↑ resends your message",
             Trouble::ModelMissing { .. } => "once it's pulled, ↑ resends your message",
             Trouble::NotOnPlan => "another model picked, ↑ resends your message",
+            Trouble::ContextFull => "once compacted, ↑ resends your message",
             _ => "↑ resends your message",
         }
     }
@@ -2102,7 +2114,7 @@ impl Trouble {
     /// trouble annoys her.
     fn mood(&self) -> Mood {
         match self {
-            Trouble::NoBrain { .. } | Trouble::NoPick | Trouble::LoggedOut | Trouble::NotOnPlan | Trouble::LocalDown { .. } | Trouble::ModelMissing { .. } | Trouble::WrongModel => Mood::Idle,
+            Trouble::NoBrain { .. } | Trouble::NoPick | Trouble::LoggedOut | Trouble::NotOnPlan | Trouble::LocalDown { .. } | Trouble::ModelMissing { .. } | Trouble::WrongModel | Trouble::ContextFull => Mood::Idle,
             _ => Mood::Annoyed,
         }
     }
@@ -3584,13 +3596,15 @@ mod tests {
             ("openai request failed: broker transport error: provider request failed: 408 Request Timeout", Some("groq/llama-3.3-70b-versatile"), Some(Trouble::Offline)),
             ("Session error: no session 20260714-408000-3dab (request failed: 4080)", None, None),
             ("Connection lost mid-response. Partial reply kept — send again to continue.", CLAUDE, Some(Trouble::Offline)),
-            // v0.12.0's local provider (measured: Ollama off; a model it hasn't pulled).
-            ("openai request failed: broker transport error: can't reach local endpoint at http://localhost:11434/v1/chat/completions — is Ollama/LM Studio running?", LOCAL, Some(Trouble::LocalDown { ollama: true })),
-            ("openai request failed: broker transport error: can't reach local endpoint at http://127.0.0.1:1234/v1/chat/completions — is Ollama/LM Studio running?", Some("local/qwen2.5-7b-instruct"), Some(Trouble::LocalDown { ollama: false })),
+            // v0.12.0's local provider (measured: Ollama off, Basalt off; a model it hasn't pulled).
+            ("openai request failed: broker transport error: can't reach local endpoint at http://localhost:11434/v1/chat/completions — is Ollama/LM Studio running?", LOCAL, Some(Trouble::LocalDown { kind: crate::provider::LocalKind::Ollama })),
+            ("openai request failed: broker transport error: can't reach local endpoint at http://127.0.0.1:8080/v1/chat/completions — is Ollama/LM Studio running?", Some("local/Qwen3.8-Flash-Next UD-IQ2_XS"), Some(Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt })),
+            ("openai request failed: broker transport error: can't reach local endpoint at http://127.0.0.1:1234/v1/chat/completions — is Ollama/LM Studio running?", Some("local/qwen2.5-7b-instruct"), Some(Trouble::LocalDown { kind: crate::provider::LocalKind::Other })),
             ("openai request failed: broker transport error: provider request failed: 404 Not Found [not_found_error]", LOCAL, Some(Trouble::ModelMissing { model: "qwen3:8b".into() })),
             ("openai request failed: broker transport error: provider request failed: 404 Not Found [api_error]", LOCAL, Some(Trouble::ModelMissing { model: "qwen3:8b".into() })),
             // Ollama: a model without tool calling; llama.cpp: a context too small (unlabelled).
             ("openai request failed: broker transport error: provider request failed: 400 Bad Request [invalid_request_error]", LOCAL, Some(Trouble::WrongModel)),
+            ("openai request failed: broker transport error: provider request failed: 400 Bad Request: prompt (65534 tokens) exceeds the context window (65536)", LOCAL, Some(Trouble::ContextFull)),
             ("broker transport error: provider request failed: 400 Bad Request", Some("local/gemma3"), Some(Trouble::WrongModel)),
             // The same statuses from another provider aren't hers to explain.
             ("openai request failed: broker transport error: provider request failed: 404 Not Found [not_found_error]", Some("groq/llama-3.3-70b-versatile"), None),
@@ -3609,8 +3623,9 @@ mod tests {
             Trouble::NotOnPlan,
             Trouble::Swamped,
             Trouble::Offline,
-            Trouble::LocalDown { ollama: true },
-            Trouble::LocalDown { ollama: false },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Ollama },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Other },
             Trouble::ModelMissing { model: "qwen3:8b".into() },
             Trouble::ModelMissing { model: "capri-qwen3".into() },
             Trouble::ModelMissing { model: "mistral".into() },
@@ -3620,6 +3635,7 @@ mod tests {
             Trouble::ModelMissing { model: "hf.co/someone/a-very-long-model-name-GGUF:Q4_K_M".into() },
             Trouble::ModelMissing { model: "a b; rm -rf ~".into() },
             Trouble::WrongModel,
+            Trouble::ContextFull,
         ];
         for t in all {
             let says = t.says();
@@ -3631,6 +3647,8 @@ mod tests {
                 Trouble::NoBrain { on: Some("Kimi") } => Some("synaps login --provider kimi-code".to_string()),
                 Trouble::NoBrain { .. } => Some(LOGIN_CMD.to_string()),
                 Trouble::LoggedOut => Some(crate::line::SIGN_IN_AGAIN.to_string()),
+                Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt } => Some("basalt-worker start".to_string()),
+                Trouble::ContextFull => Some("synaps --attach capri".to_string()),
                 Trouble::ModelMissing { model } if model == "qwen3:8b" => Some("ollama pull qwen3:8b".to_string()),
                 Trouble::ModelMissing { model } if model == "capri-qwen3" => Some("ollama create capri-qwen3 -f Modelfile".to_string()),
                 // Library models with no tag are pulled, as they always were.

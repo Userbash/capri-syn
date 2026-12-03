@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""capri-basalt-bridge: Synaps-compatible streaming OpenAI bridge for local Basalt.
+
+Why this exists:
+1. Synaps 0.12.0 rejects whitespace in `local/<model>` IDs, while Basalt serves
+   GGUF/Basalt model IDs with spaces (e.g. `Qwen3.8-Flash-Next UD-IQ2_XS`).
+   This bridge exposes deterministic space-free slugs (`Qwen3.8-Flash-Next-UD-IQ2_XS`)
+   on `/v1/models` and rewrites `model` back to the live Basalt ID on `/v1/chat/completions`.
+2. Basalt runs with `parallel=1` on RTX 5070 Ti (16 GB VRAM, 64K KV cache).
+   A request lock serializes concurrent inference requests cleanly instead of racing.
+3. Zero external dependencies (Python 3 stdlib only), full SSE streaming passthrough.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import http.server
+import json
+import os
+import re
+import socketserver
+import sys
+import threading
+import urllib.parse
+from typing import Any
+
+DEFAULT_LISTEN_HOST = os.environ.get("CAPRI_BASALT_BRIDGE_HOST", "127.0.0.1")
+DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
+DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:8080")
+# Keep ~21.5K tokens of headroom inside Basalt's 65536-token context window (leaves room for MCP tools + answer).
+CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "44000"))
+
+_TIKTOKEN_ENC = None
+try:
+    import tiktoken as _tiktoken
+    _TIKTOKEN_ENC = _tiktoken.get_encoding("o200k_base")
+except Exception:
+    _TIKTOKEN_ENC = None
+
+# Serialize inference calls to honor Basalt's parallel=1 contract.
+INFERENCE_LOCK = threading.Lock()
+_SLUG_CACHE_LOCK = threading.Lock()
+_SLUG_TO_RAW: dict[str, str] = {}
+
+
+def slugify_model_id(raw_id: str) -> str:
+    """Convert a Basalt model ID to a Synaps-safe space-free slug."""
+    s = raw_id.strip()
+    s = re.sub(r"\s+", "-", s)
+    return s
+
+
+def rewrite_models_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite `/v1/models` entries to Synaps-safe slugs and refresh the mapping cache."""
+    mapping: dict[str, str] = {}
+    out = dict(payload)
+
+    def _rewrite_list(items: list[Any]) -> list[Any]:
+        result = []
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                raw_id = item["id"]
+                slug = slugify_model_id(raw_id)
+                mapping[slug] = raw_id
+                mapping[raw_id] = raw_id
+                copy = dict(item)
+                copy["id"] = slug
+                copy["basalt_raw_id"] = raw_id
+                result.append(copy)
+            else:
+                result.append(item)
+        return result
+
+    if isinstance(payload.get("data"), list):
+        out["data"] = _rewrite_list(payload["data"])
+    if isinstance(payload.get("models"), list):
+        out["models"] = _rewrite_list(payload["models"])
+
+    if mapping:
+        with _SLUG_CACHE_LOCK:
+            _SLUG_TO_RAW.clear()
+            _SLUG_TO_RAW.update(mapping)
+    return out
+
+
+def _estimate_tokens(obj: Any) -> int:
+    """Count tokens using OpenAI's proven tiktoken (o200k_base) when available, else fallback."""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if _TIKTOKEN_ENC is not None:
+        return max(1, len(_TIKTOKEN_ENC.encode(raw, disallowed_special=())))
+    return max(1, int(len(raw) / 2.2))
+
+
+def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group non-system messages into atomic turns so assistant(tool_calls)+tool results stay paired."""
+    groups: list[list[dict[str, Any]]] = []
+    for msg in messages:
+        role = msg.get("role") if isinstance(msg, dict) else None
+        if role == "tool" and groups:
+            groups[-1].append(msg)
+        else:
+            groups.append([msg])
+    return groups
+
+
+def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int = CONTEXT_BUDGET_TOKENS) -> tuple[dict[str, Any], int]:
+    """Sliding-window trim of oldest conversation turns when prompt approaches Basalt's 64K ceiling.
+    Always preserves system messages and keeps assistant(tool_calls)+tool pairs intact.
+    Returns (possibly_updated_payload, dropped_message_count)."""
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list) or len(msgs) <= 2:
+        return payload, 0
+
+    tools_cost = _estimate_tokens(payload.get("tools", [])) if payload.get("tools") else 0
+    total_cost = tools_cost + _estimate_tokens(msgs)
+    if total_cost <= budget_tokens:
+        return payload, 0
+
+    sys_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    conv_msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))]
+    groups = _group_turns(conv_msgs)
+    if len(groups) <= 1:
+        return payload, 0
+
+    sys_cost = tools_cost + _estimate_tokens(sys_msgs)
+    group_costs = [_estimate_tokens(g) for g in groups]
+    kept: list[list[dict[str, Any]]] = []
+    used = sys_cost
+    # Walk from newest to oldest, always keeping at least the latest turn.
+    for g, cost in reversed(list(zip(groups, group_costs))):
+        if kept and used + cost > budget_tokens:
+            break
+        kept.append(g)
+        used += cost
+    kept.reverse()
+    new_conv = [m for g in kept for m in g]
+    dropped = len(conv_msgs) - len(new_conv)
+    if dropped <= 0:
+        return payload, 0
+
+    updated = dict(payload)
+    updated["messages"] = sys_msgs + new_conv
+    return updated, dropped
+
+
+def resolve_raw_model(requested: str, upstream: str) -> str:
+    """Resolve a Synaps-safe slug (or raw ID) to Basalt's live model ID."""
+    req = requested.strip()
+    with _SLUG_CACHE_LOCK:
+        if req in _SLUG_TO_RAW:
+            return _SLUG_TO_RAW[req]
+    # Refresh from upstream /v1/models on cache miss.
+    try:
+        status, _, body = _upstream_get(upstream, "/v1/models", timeout=5.0)
+        if status == 200:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                rewrite_models_payload(data)
+    except Exception:
+        pass
+    with _SLUG_CACHE_LOCK:
+        if req in _SLUG_TO_RAW:
+            return _SLUG_TO_RAW[req]
+        # Fallback: if Basalt serves a single model and caller asked for `basalt` or `default`.
+        if req.lower() in {"basalt", "default", "local"} and _SLUG_TO_RAW:
+            return next(iter(_SLUG_TO_RAW.values()))
+    return req
+
+
+def _parse_upstream(upstream: str) -> tuple[str, int, str]:
+    parsed = urllib.parse.urlsplit(upstream)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    prefix = parsed.path.rstrip("/")
+    return host, port, prefix
+
+
+def _upstream_get(upstream: str, path: str, timeout: float = 10.0) -> tuple[int, list[tuple[str, str]], bytes]:
+    host, port, prefix = _parse_upstream(upstream)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", f"{prefix}{path}", headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, resp.getheaders(), body
+    finally:
+        conn.close()
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(upstream: str):
+    class BridgeHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[capri-basalt-bridge] {self.address_string()} - {fmt % args}\n")
+            sys.stderr.flush()
+
+        def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path in ("/v1/models", "/models"):
+                try:
+                    status, _, body = _upstream_get(upstream, "/v1/models", timeout=5.0)
+                except Exception as exc:
+                    self._send_json(502, {"error": {"message": f"Basalt upstream unreachable: {exc}"}})
+                    return
+                if status == 200:
+                    try:
+                        parsed = json.loads(body.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict):
+                            self._send_json(200, rewrite_models_payload(parsed))
+                            return
+                    except Exception:
+                        pass
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path in ("/health", "/v1/health"):
+                try:
+                    status, _, body = _upstream_get(upstream, "/v1/models", timeout=3.0)
+                    self._send_json(200 if status == 200 else 502, {"ok": status == 200, "upstream": upstream})
+                except Exception as exc:
+                    self._send_json(502, {"ok": False, "error": str(exc)})
+                return
+
+            self._proxy_passthrough("GET", b"")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            # Rewrite `model` field from Synaps slug back to Basalt raw model ID and guard 64K context.
+            if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/completions") or self.path.startswith("/v1/messages"):
+                payload = None
+                try:
+                    parsed = json.loads(body.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        if isinstance(parsed.get("model"), str):
+                            parsed["model"] = resolve_raw_model(parsed["model"], upstream)
+                        parsed, dropped = trim_messages_for_context(parsed)
+                        if dropped:
+                            self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)
+                        payload = parsed
+                        body = json.dumps(parsed).encode("utf-8")
+                except Exception:
+                    pass
+                with INFERENCE_LOCK:
+                    self._proxy_passthrough("POST", body, retry_payload=payload)
+                return
+            self._proxy_passthrough("POST", body)
+
+        def _proxy_passthrough(self, method: str, body: bytes, retry_payload: dict[str, Any] | None = None) -> None:
+            host, port, prefix = _parse_upstream(upstream)
+            conn = http.client.HTTPConnection(host, port, timeout=600.0)
+            try:
+                fwd_headers: dict[str, str] = {}
+                for k, v in self.headers.items():
+                    kl = k.lower()
+                    if kl in ("host", "content-length", "connection", "transfer-encoding", "accept-encoding"):
+                        continue
+                    fwd_headers[k] = v
+                if body:
+                    fwd_headers["Content-Length"] = str(len(body))
+                conn.request(method, f"{prefix}{self.path}", body=body if body else None, headers=fwd_headers)
+                resp = conn.getresponse()
+
+                # Reactive fallback: if Basalt still returns 400 context-overflow, trim harder and retry once.
+                if resp.status == 400 and retry_payload is not None:
+                    err_body = resp.read()
+                    if b"exceeds the context window" in err_body.lower():
+                        trimmed, dropped = trim_messages_for_context(retry_payload, budget_tokens=int(CONTEXT_BUDGET_TOKENS * 0.6))
+                        if dropped > 0:
+                            self.log_message("context overflow retry: trimmed %d more messages", dropped)
+                            conn.close()
+                            self._proxy_passthrough(method, json.dumps(trimmed).encode("utf-8"), retry_payload=None)
+                            return
+                    self.send_response(400)
+                    for k, v in resp.getheaders():
+                        kl = k.lower()
+                        if kl in ("transfer-encoding", "connection", "keep-alive", "content-length"):
+                            continue
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+
+                is_sse = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    kl = k.lower()
+                    if kl in ("transfer-encoding", "connection", "keep-alive"):
+                        continue
+                    self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                if is_sse:
+                    while True:
+                        line = resp.readline()
+                        if not line:
+                            break
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                else:
+                    while True:
+                        chunk = resp.read(16384)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except BrokenPipeError:
+                pass
+            except Exception as exc:
+                try:
+                    self._send_json(502, {"error": {"message": f"Basalt bridge error: {exc}"}})
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+
+    return BridgeHandler
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Synaps-compatible OpenAI streaming bridge for Basalt")
+    ap.add_argument("--host", default=DEFAULT_LISTEN_HOST)
+    ap.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT)
+    ap.add_argument("--upstream", default=DEFAULT_UPSTREAM)
+    args = ap.parse_args()
+
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(args.upstream))
+    sys.stderr.write(f"[capri-basalt-bridge] listening on http://{args.host}:{args.port} -> {args.upstream}\n")
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

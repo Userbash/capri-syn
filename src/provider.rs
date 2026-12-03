@@ -544,6 +544,57 @@ fn resolve(host: &str, left: impl Fn() -> Option<Duration>) -> Option<Vec<std::n
     rx.recv_timeout(left()?).ok()
 }
 
+/// Which local OpenAI-compatible server a URL points to, for accurate diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    Ollama,
+    Basalt,
+    Other,
+}
+
+/// Classify a local server URL by its conventional port (`:11434` Ollama, `:8080`/`:8081` Basalt).
+pub fn local_kind(url: &str) -> LocalKind {
+    let u = url.trim().to_ascii_lowercase();
+    if u.contains(":11434/") || u.ends_with(":11434") {
+        LocalKind::Ollama
+    } else if u.contains(":8080/") || u.ends_with(":8080") || u.contains(":8081/") || u.ends_with(":8081") {
+        LocalKind::Basalt
+    } else {
+        LocalKind::Other
+    }
+}
+
+/// Metadata parsed from an OpenAI-compatible `/v1/models` entry (including Basalt's `owned_by`,
+/// `meta.n_ctx`, and `status.value`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalModelInfo {
+    pub id: String,
+    pub n_ctx: Option<u64>,
+    pub loaded: Option<bool>,
+    pub basalt: bool,
+}
+
+/// Parse an OpenAI-compatible `/v1/models` JSON body into [`LocalModelInfo`] entries.
+pub fn parse_models_info(body: &str) -> Option<Vec<LocalModelInfo>> {
+    let v: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let list = v.get("data")?.as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str()?.to_string();
+                let n_ctx = m.get("meta").and_then(|meta| meta.get("n_ctx")).and_then(|n| n.as_u64());
+                let loaded = m
+                    .get("status")
+                    .and_then(|st| st.get("value"))
+                    .and_then(|val| val.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("loaded"));
+                let basalt = m.get("owned_by").and_then(|o| o.as_str()).is_some_and(|o| o.eq_ignore_ascii_case("basalt"));
+                Some(LocalModelInfo { id, n_ctx, loaded, basalt })
+            })
+            .collect(),
+    )
+}
+
 /// An HTTP reply to `GET /models`: an OpenAI-style list (`{"data": [{"id": …}]}`).
 fn models_reply(reply: &str) -> Local {
     let status = reply.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()).unwrap_or(0);
@@ -551,12 +602,9 @@ fn models_reply(reply: &str) -> Local {
     if status != 200 {
         return Local::Odd(status);
     }
-    match serde_json::from_str::<serde_json::Value>(body.trim()) {
-        Ok(v) => match v.get("data").and_then(|d| d.as_array()) {
-            Some(list) => Local::Up(list.iter().filter_map(|m| m.get("id").and_then(|i| i.as_str())).map(str::to_string).collect()),
-            None => Local::Odd(status),
-        },
-        Err(_) => Local::Odd(status),
+    match parse_models_info(body) {
+        Some(list) => Local::Up(list.into_iter().map(|m| m.id).collect()),
+        None => Local::Odd(status),
     }
 }
 
@@ -1081,5 +1129,30 @@ mod tests {
         let far = Status { here: false, local: Some(("http://localhost:11434/v1".into(), Local::Up(vec!["qwen3:8b".into()]))), ..none };
         assert!(far.menu().is_empty());
         assert_eq!(Status::default().menu(), Vec::new(), "no model yet: nothing");
+    }
+
+    #[test]
+    fn basalt_models_metadata_and_kind_are_parsed() {
+        assert_eq!(local_kind("http://127.0.0.1:8080/v1"), LocalKind::Basalt);
+        assert_eq!(local_kind("http://127.0.0.1:8080/v1/chat/completions"), LocalKind::Basalt);
+        assert_eq!(local_kind("http://localhost:11434/v1"), LocalKind::Ollama);
+        assert_eq!(local_kind("http://127.0.0.1:1234/v1"), LocalKind::Other);
+
+        let body = r#"{"object":"list","data":[{"id":"Qwen3.8-Flash-Next UD-IQ2_XS","object":"model","owned_by":"basalt","status":{"value":"unloaded"},"asleep":false,"meta":{"n_ctx":65536}}]}"#;
+        let info = parse_models_info(body).expect("valid Basalt /v1/models JSON");
+        assert_eq!(
+            info,
+            vec![LocalModelInfo {
+                id: "Qwen3.8-Flash-Next UD-IQ2_XS".into(),
+                n_ctx: Some(65536),
+                loaded: Some(false),
+                basalt: true,
+            }]
+        );
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+        let local = models_reply(&reply);
+        assert_eq!(local, Local::Up(vec!["Qwen3.8-Flash-Next UD-IQ2_XS".into()]));
+        assert!(local.has("local/Qwen3.8-Flash-Next UD-IQ2_XS"));
+        assert_eq!(model_label("local/Qwen3.8-Flash-Next UD-IQ2_XS"), "QWEN3.8-FLASH-NEXT UD-IQ2_XS");
     }
 }

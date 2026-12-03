@@ -222,7 +222,7 @@ pub fn end_phrase(text: &str) -> bool {
         return false;
     }
     while let Some(&first) = w.first() {
-        if ["ok", "okay", "alright", "thanks"].contains(&first) && w.len() > 1 {
+        if ["ok", "okay", "alright", "thanks", "ок", "окей", "ладно", "спасибо"].contains(&first) && w.len() > 1 {
             w.remove(0);
         } else if first == "all" && w.get(1) == Some(&"right") && w.len() > 2 {
             w.drain(..2);
@@ -232,7 +232,7 @@ pub fn end_phrase(text: &str) -> bool {
     }
     loop {
         let n = w.len();
-        if n > 1 && ["capri", "thanks"].contains(&w[n - 1]) {
+        if n > 1 && ["capri", "thanks", "капри", "спасибо"].contains(&w[n - 1]) {
             w.pop();
         } else if n > 2 && matches!((w[n - 2], w[n - 1]), ("for", "now") | ("thank", "you")) {
             w.truncate(n - 2);
@@ -241,7 +241,26 @@ pub fn end_phrase(text: &str) -> bool {
         }
     }
     let p = w.join(" ");
-    ["that's all", "that is all", "that'll be all", "we're done", "we are done", "stop listening", "goodbye", "bye", "bye bye"].contains(&p.as_str())
+    [
+        "that's all",
+        "that is all",
+        "that'll be all",
+        "we're done",
+        "we are done",
+        "stop listening",
+        "goodbye",
+        "bye",
+        "bye bye",
+        "пока",
+        "до свидания",
+        "всё",
+        "все",
+        "хватит",
+        "стоп",
+        "хватит слушать",
+        "конец связи",
+    ]
+    .contains(&p.as_str())
 }
 
 /// The sidecar's reason for refusing the wake stream (`heard`, no text, right after `listen-start wake`):
@@ -710,5 +729,13 @@ mod tests {
         assert!(HINT.len() < 120, "the echo is cut at 200 chars: the hint must leave room for his words");
         assert_eq!(mouth_frame(0), "neutral");
         assert_eq!(mouth_frame(9), "idle-mouth_wide");
+    }
+
+    #[test]
+    fn russian_end_phrases_stop_handsfree() {
+        for s in ["Пока", "Пока, Капри!", "Ладно, хватит", "Спасибо, всё", "До свидания, Капри", "Хватит слушать"] {
+            assert!(end_phrase(s), "should end hands-free: {s}");
+        }
+        assert!(!end_phrase("Привет Капри, проверь видеокарту"));
     }
 }

@@ -536,6 +536,21 @@ fn range(name: &str, r: [f64; 2], min: f64) -> Result<(f64, f64)> {
     Ok((r[0], r[1]))
 }
 
+/// Whether `m` (already trimmed) is a valid `[session] model` value.
+/// Cloud/account models take no whitespace; `local/<name>` models (Basalt, LM Studio, llama.cpp)
+/// may contain internal ASCII spaces (e.g. `local/Qwen3.8-Flash-Next UD-IQ2_XS`), but never
+/// control characters, tabs, newlines, or an empty suffix.
+pub fn valid_model_name(m: &str) -> bool {
+    if m.is_empty() || m.chars().any(char::is_control) {
+        return false;
+    }
+    if let Some(rest) = m.strip_prefix("local/") {
+        !rest.is_empty() && !rest.starts_with(' ') && !rest.chars().any(|c| c.is_whitespace() && c != ' ')
+    } else {
+        !m.contains(char::is_whitespace)
+    }
+}
+
 impl Settings {
     pub fn path() -> PathBuf {
         let base = crate::platform::base_dir(crate::platform::BaseDir::Config).unwrap_or_else(std::env::temp_dir);
@@ -604,7 +619,7 @@ impl Settings {
         let mut session = SessionSettings::default();
         if let Some(r) = raw.session {
             if let Some(m) = r.model.map(|m| m.trim().to_string()) {
-                anyhow::ensure!(!m.is_empty() && !m.contains(char::is_whitespace), "session.model must be a model name");
+                anyhow::ensure!(valid_model_name(&m), "session.model must be a model name");
                 session.model = Some(m);
             }
             if let Some(t) = r.thinking.map(|t| t.trim().to_ascii_lowercase()) {
@@ -627,7 +642,23 @@ impl Settings {
                 voice.enabled = e;
             }
             if let Some(m) = v.stt_model.map(|m| m.trim().to_string()) {
-                anyhow::ensure!(["tiny.en", "base.en", "small.en", "medium.en"].contains(&m.as_str()), "voice.stt_model must be \"base.en\", \"small.en\" or \"medium.en\"");
+                anyhow::ensure!(
+                    [
+                        "tiny.en",
+                        "base.en",
+                        "small.en",
+                        "medium.en",
+                        "small",
+                        "medium",
+                        "large-v3-turbo",
+                        "gigaam-v3-e2e-ctc",
+                        "gigaam-v3-e2e-rnnt",
+                        "gigaam-v3-ctc",
+                        "gigaam-v3-rnnt",
+                    ]
+                    .contains(&m.as_str()),
+                    "voice.stt_model must be a supported Whisper or GigaAM ONNX model"
+                );
                 voice.stt_model = m;
             }
             if let Some(n) = v.voice.map(|n| n.trim().to_string()) {
@@ -1734,5 +1765,30 @@ fullscreen = "stay"
         assert!(!q.stuck(b, t0 + WRITE_STUCK / 2) && q.stuck(b, t0 + WRITE_STUCK) && q.stuck_now(t0 + WRITE_STUCK));
         assert_eq!(q.finish(b), Some((2, true)), "the last is in: the reload now");
         assert!(!q.busy() && q.start(t0).is_none());
+    }
+
+    #[test]
+    fn local_model_with_spaces_parses_while_cloud_and_control_reject() {
+        let s = Settings::parse("[session]\nmodel = \"local/Qwen3.8-Flash-Next UD-IQ2_XS\"\n").unwrap();
+        assert_eq!(s.session.model.as_deref(), Some("local/Qwen3.8-Flash-Next UD-IQ2_XS"));
+        assert!(valid_model_name("local/Qwen3.8-Flash-Next UD-IQ2_XS"));
+        assert!(valid_model_name("local/qwen3:8b"));
+        assert!(valid_model_name("claude-sonnet-4-6"));
+        assert!(!valid_model_name("local/"));
+        assert!(!valid_model_name("local/   "));
+        assert!(!valid_model_name("local/bad\tname"));
+        assert!(!valid_model_name("local/bad\nname"));
+        assert!(!valid_model_name("claude sonnet"));
+        assert!(Settings::parse("[session]\nmodel = \"claude sonnet\"\n").is_err());
+        assert!(Settings::parse("[session]\nmodel = \"local/bad\\tmodel\"\n").is_err());
+    }
+
+    #[test]
+    fn multilingual_whisper_stt_models_parse() {
+        for m in ["small", "medium", "large-v3-turbo", "small.en", "gigaam-v3-e2e-ctc", "gigaam-v3-e2e-rnnt"] {
+            let s = Settings::parse(&format!("[voice]\nstt_model = \"{m}\"\n")).unwrap();
+            assert_eq!(s.voice.stt_model, m);
+        }
+        assert!(Settings::parse("[voice]\nstt_model = \"unknown-model\"\n").is_err());
     }
 }

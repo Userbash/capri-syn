@@ -80,13 +80,22 @@ TEST = os.environ.get('CAPRI_VOICE_TEST')   # a test sidecar: never a real (alsa
 # In use the stream is pinned: pactl and WirePlumber can't move it, and pw-record ends with its source.
 MOVABLE = bool(TEST and os.environ.get('CAPRI_VOICE_TEST_MOVABLE'))
 STT_FILES = {'tiny.en': 'ggml-tiny.en-q5_1.bin', 'base.en': 'ggml-base.en-q5_1.bin', 'small.en': 'ggml-small.en-q5_1.bin',
-             'medium.en': f'{HOME}/.local/share/pywhispercpp/models/ggml-medium.en-q5_0.bin'}
+             'medium.en': f'{HOME}/.local/share/pywhispercpp/models/ggml-medium.en-q5_0.bin',
+             'small': 'ggml-small-q5_1.bin', 'medium': 'ggml-medium-q5_0.bin', 'large-v3-turbo': 'ggml-large-v3-turbo-q5_0.bin'}
+ONNX_ASR_MODELS = {'gigaam-v3-e2e-ctc', 'gigaam-v3-e2e-rnnt', 'gigaam-v3-ctc', 'gigaam-v3-rnnt'}
 # Whisper's recognition prompt: words it should spell her way. Generic on purpose; a user's own names,
 # machines and jargon come from `[voice] vocab` in settings.toml and are appended (vocab_prompt).
 VOCAB = 'Capri, choom, preem, Night City, Synaps, ' + ('capri-ctl' if WIN else 'avatarctl')   # her CLI on this OS
+VOCAB_RU = 'Капри, чум, Найт-Сити, Базальт, Синапс'
 VOCAB_MAX_WORDS, VOCAB_WORD_CHARS, VOCAB_USER_CHARS = 16, 32, 200   # the user's part: words, one word, all of it
 SAY_FIX = [(r'\bSynaps\b', 'Synapse'), (r'\bGPUI\b', 'G P U I'), (r'\bavatarctl\b', 'avatar control'), (r'\bcapri-ctl\b', 'Capri control'),
            (r'\bi3\b', 'i three'), (r'\bCI\b', 'C I'), (r'\bPR\b', 'P R'), (r'\bchoom\b', 'chewm')]
+CYRILLIC_RE = re.compile(r'[А-Яа-яЁё]')
+SAY_FIX_RU = [
+    (r'\bSynaps\b', 'Синапс'), (r'\bBasalt\b', 'Базальт'), (r'\bBazzite\b', 'Баззайт'),
+    (r'\bVRAM\b', 'видеопамять'), (r'\bGPU\b', 'ГПУ'), (r'\bCPU\b', 'ЦПУ'),
+    (r'\bAPI\b', 'апи'), (r'\bGPUI\b', 'джи пи ю ай'), (r'\bCapri\b', 'Капри'),
+]
 MIC_RATE, TTS_RATE, STEP_MS = 16000, 24000, 90
 
 
@@ -129,17 +138,36 @@ TAGS = re.compile(r'\[[^\]]*\]|\([^)]*\)|(?<![\w*+\-/=^%])\*[A-Za-z]+(?: [A-Za-z
 
 class Stt:
     def __init__(self, name):
+        t = now_ms()
+        self.name = name
+        self.multilingual = not name.endswith('.en')
+        self.prompt = f'{VOCAB}, {VOCAB_RU}' if self.multilingual else VOCAB
+        self.conf = None
+        if name in ONNX_ASR_MODELS:
+            import onnx_asr
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = THREADS
+            so.inter_op_num_threads = 1
+            self.backend = 'onnx-asr'
+            self.m = None
+            self.asr = onnx_asr.load_model(name, quantization='int8', providers=['CPUExecutionProvider'], sess_options=so)
+            log(f'stt {name} loaded in {now_ms() - t:.0f} ms (onnx-asr int8, {THREADS} threads, CPU)')
+            return
         from pywhispercpp.model import Model
         path = STT_FILES.get(name, STT_FILES['small.en'])
         path = path if os.path.isabs(path) else f'{MODELS}/{path}'
-        t = now_ms()
-        self.name = name
-        self.prompt = VOCAB      # the recognition prompt (vocab_prompt: the user's words appended)
+        self.backend = 'whisper'
+        self.asr = None
         self.m = Model(path, n_threads=THREADS, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
-        self.conf = None
-        log(f'stt {name} loaded in {now_ms() - t:.0f} ms ({os.path.basename(path)}, {THREADS} threads, CPU)')
+        log(f'stt {name} loaded in {now_ms() - t:.0f} ms ({os.path.basename(path)}, {THREADS} threads, CPU{" multilingual" if self.multilingual else ""})')
 
     def __call__(self, pcm, speech_ms=None, prompt=..., floor=512, tokens=None):
+        if getattr(self, 'backend', 'whisper') == 'onnx-asr':
+            res = self.asr.recognize(np.asarray(pcm, dtype=np.float32), sample_rate=MIC_RATE)
+            text = (res if isinstance(res, str) else ' '.join(str(x) for x in res)).strip()
+            self.conf = None
+            return ' '.join(text.split())
         # The encoder window cut to the utterance (+1 s), not Whisper's fixed 30 s, but never under
         # 512 (10 s): a trimmed clip in a smaller window decodes into loops ("b, b, b, b", "yes,
         # yes, yes") and slow temperature retries. Measured on 30 sentences of 1-3 s of speech:
@@ -147,8 +175,17 @@ class Stt:
         prompt = self.prompt if prompt is ... else prompt   # ...: the recognition prompt; None: none
         dur = len(pcm) / MIC_RATE
         ctx = max(floor, min(1500, int(np.ceil((dur + 1.0) * 50 / 64) * 64)))
-        segs = self.m.transcribe(pcm, initial_prompt=prompt or '', no_context=True, single_segment=True, audio_ctx=ctx, temperature=0.0,
-                                 temperature_inc=0.0, max_tokens=tokens or int(16 + 12 * dur))
+        kwargs = dict(initial_prompt=prompt or '', no_context=True, single_segment=True, audio_ctx=ctx, temperature=0.0,
+                      temperature_inc=0.0, max_tokens=tokens or int(16 + 12 * dur))
+        if self.multilingual:
+            lang = os.environ.get('CAPRI_VOICE_LANG', 'auto').strip() or 'auto'
+            kwargs['language'] = '' if lang == 'auto' else lang
+            # Keep dynamic audio_ctx (floor=512) for 4-5x faster CPU encoding, while using
+            # multi-segment decoding, default temperature fallback, and unbounded Cyrillic token budget.
+            kwargs['single_segment'] = False
+            kwargs.pop('temperature_inc', None)
+            kwargs['max_tokens'] = tokens or 0
+        segs = self.m.transcribe(pcm, **kwargs)
         text = ' '.join(s.text for s in segs).strip()
         self.conf = self._conf()
         text = TAGS.sub('', text).strip()     # [Music], (coughs), *cough*
@@ -227,20 +264,34 @@ WAKE_CAPRI = re.compile(_CAPRI)
 # "Capri, no." written as one word ("Caprino"): the phrase, then a short reply fused to it (only read by wake_loose)
 WAKE_CAPRI_FUSED = re.compile(r"((?:k|c|ck|g|q)[aeiouy]{1,2}[rl]?h?p{1,2}r(?:[eiy]{1,3}|ay))(no|nope|yes|yeah|yep|bye|okay|ok|go|stop|wait)")
 WAKE_FUSED = re.compile(r"h[aeiy]{1,3}(?:l[aeiy]{0,2})?" + _CAPRI)     # "Haikapri", "Hekopri", "Heikah Preen", "Helicapri"
-WAKE_HF = {"let's talk", 'lets talk', "let's chat", 'lets chat', 'hands free', 'handsfree'}
+WAKE_HF = {"let's talk", 'lets talk', "let's chat", 'lets chat', 'hands free', 'handsfree', 'давай поговорим', 'поболтаем'}
+WAKE_HEY_RU = {'хей', 'хэй', 'хай', 'эй', 'гей', 'кей', 'хе', 'хэ', 'э', 'привет', 'слушай', 'окей', 'ок', 'хелло', 'алло'}
+WAKE_CAPRI_RU = re.compile(r'(?:к|г)[ао]р?пр[иеыао]?(?:н|на|шка|с|з|о|а)?')
+WAKE_FUSED_RU = re.compile(r'(?:х[еэа]й|эй|гей|кей)(?:к|г)[ао]р?пр[иеыао]?(?:н|на|шка|с|з|о|а)?')
+
+
+def _norm_tok(t):
+    t = t.lower()
+    if CYRILLIC_RE.search(t):
+        return t.strip("'")
+    t = unicodedata.normalize('NFKD', t).encode('ascii', 'ignore').decode()
+    return t[:-2] if t.endswith("'s") else t.strip("'")
 
 
 def _wake_words(text):
-    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode()      # "Caprín" -> "Caprin"
-    toks = [(m.group().lower(), m.end()) for m in re.finditer(r"[A-Za-z']+", text)]
-    return toks, [t[:-2] if t.endswith("'s") else t.strip("'") for t, _ in toks]
+    toks = [(m.group(), m.end()) for m in re.finditer(r"[^\W\d_']+(?:'[^\W\d_']+)?", text, re.UNICODE)]
+    return toks, [_norm_tok(t) for t, _ in toks]
 
 
 def wake_find(text, start=False):
-    """Where "hey capri" ends in Whisper's words (an offset into text), or None: a hey-like word, then a capri-like
-    one (one word or two), or the two fused ("Haikapri"). start: only as its first words."""
+    """Where "hey capri" / "хей капри" ends in Whisper's words (an offset into text), or None: a hey-like word,
+    then a capri-like one (one word or two), or the two fused ("Haikapri"). start: only as its first words."""
     toks, w = _wake_words(text)
     for i in range(min(1, len(w)) if start else len(w)):
+        if w[i] in WAKE_HEY_RU and i + 1 < len(w) and WAKE_CAPRI_RU.fullmatch(w[i + 1]):
+            return toks[i + 1][1]
+        if WAKE_FUSED_RU.fullmatch(w[i]):
+            return toks[i][1]
         for k in (1, 2):
             if w[i] in WAKE_HEY and i + 1 + k <= len(w) and WAKE_CAPRI.fullmatch(''.join(w[i + 1:i + 1 + k])):
                 return toks[i + k][1]
@@ -258,6 +309,8 @@ def wake_loose(text):
     for i in range(min(2, len(w))):
         if i and len(w[0]) > 3:
             break                       # "What's Capri doing": a real word first, not the misheard "hey"
+        if WAKE_CAPRI_RU.fullmatch(w[i]):
+            return toks[i][1]
         for k in (1, 2):
             if i + k <= len(w) and WAKE_CAPRI.fullmatch(''.join(w[i:i + k])):
                 return toks[i + k - 1][1]
@@ -273,10 +326,8 @@ def wake_says(text):
 
 
 def wake_rest(text, loose=False, again=True):
-    """What he said after "hey capri" (the phrase cut), and whether it asks for hands-free. Whisper's doubled phrase
-    ("Hey, Capri. Hey, Capri." for one "Hey Capri" and a pause) is cut whole (again=False: only the first; see the
-    check's bare). loose: see wake_loose."""
-    text = unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode()
+    """What he said after "hey capri" / "хей капри" (the phrase cut), and whether it asks for hands-free.
+    Preserves Cyrillic and Unicode text intact."""
     e = wake_find(text)
     if e is None and loose:
         e = wake_loose(text)
@@ -284,8 +335,8 @@ def wake_rest(text, loose=False, again=True):
     while again and e is not None and (e2 := wake_find(rest, start=True)) is not None:
         rest = rest[e2:].lstrip(" ,.!?:;-")
     rest = rest[:1].upper() + rest[1:]
-    words = re.sub(r"[^a-z' ]", ' ', rest.lower().replace('-', ' ')).split()
-    while words and words[-1] in ('please', 'capri'):
+    words = re.sub(r"[^\w' ]", ' ', rest.lower().replace('-', ' '), flags=re.UNICODE).split()
+    while words and words[-1] in ('please', 'capri', 'пожалуйста', 'капри'):
         words.pop()
     return rest, ' '.join(words) in WAKE_HF
 
@@ -683,7 +734,7 @@ def dangles(text):
     t = text.strip()
     if re.search(r'(,|…|\.\.\.|-|—)$', t):
         return True
-    w = re.sub(r'[^a-z\' ]', ' ', t.lower()).split()
+    w = re.sub(r"[^a-zа-яё' ]", ' ', t.lower()).split()
     return bool(w) and w[-1] in DANGLING
 
 
@@ -698,7 +749,7 @@ def speech_span(probs, mode='hold'):
 def unloop(text):
     """A decode loop ("no, no, no, no, ...") kept once: a run of 4+ of the same word."""
     w = text.split()
-    key = lambda x: re.sub(r'[^a-z0-9]', '', x.lower())
+    key = lambda x: re.sub(r'[^a-zа-яё0-9]', '', x.lower())
     out, i = [], 0
     while i < len(w):
         j = i
@@ -709,7 +760,7 @@ def unloop(text):
     return ' '.join(out)
 
 
-SHORT_OK = {'no', 'ok', 'hi', 'go', 'yo', 'ya', 'ye', 'up', 'on', 'me', 'do', 'it'}
+SHORT_OK = {'no', 'ok', 'hi', 'go', 'yo', 'ya', 'ye', 'up', 'on', 'me', 'do', 'it', 'да', 'ок', 'не', 'ну', 'ау'}
 JUNK_ALWAYS = {'you', 'thanks for watching', 'thank you for watching', 'thank you so much for watching', 'please subscribe',
                'like and subscribe', 'see you in the next video'}
 # Whisper's credits: the line starts with them ("Subtitles by the Amara.org community"), or names the two sites anywhere
@@ -729,7 +780,7 @@ VOCAB_WORDS = set(re.findall(r"[a-z0-9']+", VOCAB.lower()))
 
 def vocab_words(prompt):
     """The words of a recognition prompt, for junk()'s prompt-echo rule."""
-    return set(re.findall(r"[a-z0-9']+", prompt.lower()))
+    return set(re.findall(r"[a-zа-яё0-9']+", prompt.lower()))
 
 
 def conf_s(conf):
@@ -741,13 +792,13 @@ def junk(text, speech_ms, vocab=None):
     """Why a transcript is junk Whisper made from near-silence or a clipped sound, or None. `vocab`: the
     recognition prompt's words (vocab_words; default: VOCAB's)."""
     t = text.lower()
-    letters = re.sub(r'[^a-z]', '', t)
-    words = re.findall(r"[a-z0-9']+", t)
+    letters = re.sub(r'[^a-zа-яё]', '', t)
+    words = re.findall(r"[a-zа-яё0-9']+", t)
     if not letters:
         return 'no letters'
     if len(letters) <= 2 and letters not in SHORT_OK:
         return 'too short'
-    if len(words) == 1 and not re.search('[aeiouy]', words[0]):
+    if len(words) == 1 and not re.search('[aeiouyаеёиоуыэюя]', words[0]):
         return 'not a word'
     whole = ' '.join(words)
     if whole in JUNK_ALWAYS or (whole in JUNK_SHORT and speech_ms < JUNK_SHORT_MS) or (whole in JUNK_BYE and speech_ms < JUNK_BYE_MS):
@@ -816,8 +867,56 @@ class Tts:
         self.rubberband = shutil.which('rubberband')
         self._styles = {}
         self._shift_off = False      # logged once: no flow graph and no rubberband, so no @ shift
+        self.piper_ru = None
+        ru_model = f'{MODELS}/ru_RU-irina-medium.onnx'
+        if os.path.exists(ru_model):
+            try:
+                t_ru = now_ms()
+                from piper.voice import PiperVoice
+                self.piper_ru = PiperVoice.load(ru_model)
+                log(f'tts piper-ru loaded in {now_ms() - t_ru:.0f} ms (ru_RU-irina-medium.onnx, CPU)')
+            except Exception as e:
+                log(f'tts piper-ru unavailable: {e}')
         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
             f'pitch {"rubberband" if self.rubberband else "in-model"})')
+
+    def _synth_piper_ru(self, text, speed=SPEED):
+        cleaned = strip_markup(text)
+        for a, b in SAY_FIX_RU:
+            cleaned = re.sub(a, b, cleaned)
+        # Drop emoji/non-BMP symbols that espeak-ng/piper can't phonemize cleanly.
+        cleaned = ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
+        if not cleaned:
+            return np.zeros(0, np.float32), TTS_RATE
+        length_scale = max(0.75, min(1.25, 1.0 / max(float(speed), 0.5)))
+        sr = int(getattr(getattr(self.piper_ru, 'config', None), 'sample_rate', 22050))
+        if hasattr(self.piper_ru, 'synthesize_stream_raw'):
+            raw = b''.join(self.piper_ru.synthesize_stream_raw(cleaned, length_scale=length_scale))
+            a = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        else:
+            syn_cfg = None
+            try:
+                from piper.config import SynthesisConfig
+                syn_cfg = SynthesisConfig(length_scale=length_scale)
+            except Exception:
+                pass
+            chunks = []
+            gen = self.piper_ru.synthesize(cleaned, syn_config=syn_cfg) if syn_cfg is not None else self.piper_ru.synthesize(cleaned)
+            for ch in gen:
+                if hasattr(ch, 'sample_rate') and ch.sample_rate:
+                    sr = int(ch.sample_rate)
+                if hasattr(ch, 'audio_float_array') and ch.audio_float_array is not None:
+                    chunks.append(np.asarray(ch.audio_float_array, dtype=np.float32))
+                elif hasattr(ch, 'audio_int16_bytes') and ch.audio_int16_bytes:
+                    chunks.append(np.frombuffer(ch.audio_int16_bytes, dtype=np.int16).astype(np.float32) / 32768.0)
+            a = np.concatenate(chunks) if chunks else np.zeros(0, np.float32)
+        if len(a) > 1 and sr != TTS_RATE:
+            try:
+                import soxr
+                a = soxr.resample(a, sr, TTS_RATE).astype(np.float32)
+            except Exception:
+                a = np.interp(np.linspace(0, len(a) - 1, int(len(a) * TTS_RATE / sr)), np.arange(len(a)), a).astype(np.float32)
+        return a, TTS_RATE
 
     def blend(self, spec):
         names, ws = blend_weights(spec)
@@ -838,6 +937,15 @@ class Tts:
         `pace`: "stretch" (Kokoro at speed 1, the time scaled by 1/speed in the rubberband pass)
         or "model" (Kokoro's own speed); without rubberband it is always "model"."""
         v = parse_voice(voice)
+        if getattr(self, 'piper_ru', None) is not None and CYRILLIC_RE.search(text):
+            a, _ = self._synth_piper_ru(text, speed=speed)
+            if v['clean'] and len(a):
+                a = clean_fx(a)
+            if v['glitch'] and len(a):
+                a = glitch(a)
+            if gap_before > 0 and len(a):
+                a = np.concatenate([np.zeros(int(max(0.0, gap_before - edge_silence(a)[0]) * TTS_RATE), np.float32), a])
+            return a
         tempo = 1.0
         if pace == 'stretch' and self.rubberband and abs(speed - 1.0) > 1e-3:
             tempo, speed = 1.0 / speed, 1.0
@@ -1675,7 +1783,7 @@ def echo_corr(mic, play, max_lag=ECHO_LAGS, with_lag=False):
 
 
 def words_of(t):
-    return re.sub(r"[^a-z0-9' ]", ' ', t.lower()).split()
+    return re.sub(r"[^a-zа-яё0-9' ]", ' ', t.lower()).split()
 
 
 def her_own(text, said):
@@ -2061,7 +2169,7 @@ class Voice:
     def _wake_filter(self):
         """(T, margin) of the decode just made, or None: the filter off (CAPRI_VOICE_WAKE_FILTER=0) or not loadable.
         Call it under stt_lock, right after the decode."""
-        if self.wake_forced is False or os.environ.get('CAPRI_VOICE_WAKE_FILTER', '1') == '0':
+        if self.wake_forced is False or getattr(self.stt, 'multilingual', False) or os.environ.get('CAPRI_VOICE_WAKE_FILTER', '1') == '0':
             return None
         if self.wake_forced is None or self.wake_forced_for is not self.stt:
             self.wake_forced, why = WakeForced.load(self.stt.m, min(4, THREADS))
@@ -2101,7 +2209,15 @@ class Voice:
                 with self.stt_lock:
                     c['text'] = wake_text(self.stt, pcm)      # kept in RAM for the turn below, never logged
                     c['tm'] = self._wake_filter()             # the sound-alike filter on the same encoder pass
-                    c['ok'] = wake_accept(wake_says(c['text']), c['tm'], self.wake_personal)
+                    is_onnx = getattr(self.stt, 'backend', '') == 'onnx-asr'
+                    # GigaAM (onnx-asr) is Russian-only with no initial_prompt for the foreign name "Capri",
+                    # so trust high-confidence openWakeWord detections (>= 0.90, already VAD-gated).
+                    says = (
+                        wake_says(c['text'])
+                        or (is_onnx and c['score'] >= 0.90)
+                        or (is_onnx and c['score'] >= 0.80 and wake_loose(c['text']) is not None)
+                    )
+                    c['ok'] = wake_accept(says, c['tm'], self.wake_personal)
             except Exception as e:
                 log(f'wake: the check failed ({e})')
             c['ms'] = now_ms() - t0

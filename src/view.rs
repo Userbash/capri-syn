@@ -11598,10 +11598,12 @@ mod header_fit_tests {
             Trouble::NotOnPlan,
             Trouble::Swamped,
             Trouble::Offline,
-            Trouble::LocalDown { ollama: true },
-            Trouble::LocalDown { ollama: false },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Ollama },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Basalt },
+            Trouble::LocalDown { kind: crate::provider::LocalKind::Other },
             Trouble::ModelMissing { model: "qwen3".into() },
             Trouble::WrongModel,
+            Trouble::ContextFull,
         ];
         v.extend(troubles.iter().map(|t| t.tag().to_string()));
         v.push("COMPACTING".into());

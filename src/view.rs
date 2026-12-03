@@ -5455,6 +5455,41 @@ impl Avatar {
         }
     }
 
+    /// Open a native OS modal password dialog (`kdialog --password` / `zenity --password`)
+    /// on Linux so sudo/secret passwords are entered directly into the desktop modal, never in chat.
+    fn open_secret_modal(&mut self, id: u64, title: String, text: String, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if !has_system_password_dialog() {
+                return false;
+            }
+            let dialog_title = if title.trim().is_empty() { "Капри — Ввод пароля".to_string() } else { format!("Капри — {title}") };
+            let prompt_msg = if text.trim().is_empty() { "Введите пароль:".to_string() } else { text };
+            let task = cx.background_executor().spawn(async move { ask_secret_system_dialog(&dialog_title, &prompt_msg) });
+            cx.spawn(async move |this, cx| {
+                let res = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.prompt_ui.as_ref().is_some_and(|u| u.view.id == id) {
+                        match res {
+                            Some(Some(pw)) if !pw.is_empty() => this.answer(Some(pw)),
+                            Some(_) => this.answer(None),
+                            None => {}
+                        }
+                        cx.notify();
+                        this.schedule(cx);
+                    }
+                });
+            })
+            .detach();
+            true
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (id, title, text, cx);
+            false
+        }
+    }
+
     fn answer(&mut self, value: Option<String>) {
         let Some(u) = self.prompt_ui.take() else { return };
         self.brain_touch(crate::brain::Touch::PromptAnswer);
@@ -5563,6 +5598,29 @@ fn keystroke_insert_text<'a>(key: &'a str, key_char: Option<&'a str>, ctrl: bool
         .filter(|s| !s.is_empty())
         .or_else(|| (key.chars().count() == 1).then_some(key))?;
     (!candidate.chars().any(char::is_control)).then_some(candidate)
+}
+
+#[cfg(target_os = "linux")]
+fn has_system_password_dialog() -> bool {
+    std::path::Path::new("/usr/bin/kdialog").exists() || std::path::Path::new("/usr/bin/zenity").exists()
+}
+
+#[cfg(target_os = "linux")]
+fn ask_secret_system_dialog(title: &str, prompt: &str) -> Option<Option<String>> {
+    use std::process::Command;
+    let out = if std::path::Path::new("/usr/bin/kdialog").exists() {
+        Command::new("/usr/bin/kdialog").args(["--title", title, "--password", prompt]).output().ok()?
+    } else if std::path::Path::new("/usr/bin/zenity").exists() {
+        Command::new("/usr/bin/zenity").args(["--password", "--title", title]).output().ok()?
+    } else {
+        return None;
+    };
+    if out.status.success() {
+        let s = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string();
+        Some(Some(s))
+    } else {
+        Some(None)
+    }
 }
 
 impl Avatar {
@@ -9118,7 +9176,11 @@ impl Avatar {
                                 let Some(u) = &this.prompt_ui else { return };
                                 if u.armed(Instant::now()) {
                                     let id = u.view.id;
-                                    this.open_input(Some(id), window, cx);
+                                    let title = u.view.title.clone();
+                                    let text = u.view.text.clone();
+                                    if !this.open_secret_modal(id, title, text, cx) {
+                                        this.open_input(Some(id), window, cx);
+                                    }
                                 }
                             }),
                         ));

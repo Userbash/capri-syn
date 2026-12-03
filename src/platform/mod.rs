@@ -24,6 +24,8 @@ use gpui_kit::{Window, WindowOptions};
 #[cfg(target_os = "linux")]
 mod hypr;
 #[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
 mod linux;
 mod os;
 pub mod pointer;
@@ -671,11 +673,10 @@ pub fn connect() -> Result<Os> {
     }
     match linux::backend() {
         linux::Backend::Wayland => {
-            let (desk, stage) = hypr::connect().map_err(|e| {
-                anyhow::anyhow!(
-                    "{e:#}. On Wayland she runs natively on Hyprland only. Not Hyprland (SA_BACKEND=wayland)? SA_BACKEND=x11 runs her through XWayland. Hyprland? Its HYPRLAND_INSTANCE_SIGNATURE has to reach her environment (`hyprctl instances` lists the ones that run): one left over from an earlier Hyprland login, as a tmux server keeps it, names none"
-                )
-            })?;
+            if let Ok((desk, stage)) = hypr::connect() {
+                return Ok(Os::new(desk, Box::new(stage)));
+            }
+            let (desk, stage) = wayland::connect()?;
             return Ok(Os::new(desk, Box::new(stage)));
         }
         linux::Backend::NoXWayland => anyhow::bail!(

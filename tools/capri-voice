@@ -898,22 +898,7 @@ class Tts:
         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
             f'pitch {"rubberband" if self.rubberband else "in-model"})')
 
-    _RU_LATIN_WORDS = {
-        'capri': 'капри', 'basalt': 'базальт', 'synaps': 'синапс', 'discord': 'дискорд',
-        'github': 'гитхаб', 'rust': 'раст', 'linux': 'линукс', 'bazzite': 'баззайт',
-        'docker': 'докер', 'podman': 'подман', 'pipewire': 'пайпвайр', 'wayland': 'вэйланд',
-        'easyeffects': 'изиэффектс', 'python': 'пайтон', 'systemd': 'системд', 'mcp': 'эмсипи',
-        'tts': 'тэтээс', 'stt': 'эстэтэ', 'gpu': 'джипию', 'cpu': 'сипию', 'vram': 'видеопамять',
-        'api': 'апи', 'http': 'аштитипи', 'ssh': 'эсэсэйч', 'vpn': 'випиэн', 'ok': 'окей',
-        'windows': 'виндовс', 'nvidia': 'энвидиа', 'silero': 'силеро', 'piper': 'пайпер',
-        'kernel': 'кернел', 'journalctl': 'журналситиэль', 'flatpak': 'флэтпак',
-    }
-    _RU_TRANSLIT = str.maketrans({
-        'a': 'а', 'b': 'б', 'c': 'к', 'd': 'д', 'e': 'е', 'f': 'ф', 'g': 'г', 'h': 'х',
-        'i': 'и', 'j': 'дж', 'k': 'к', 'l': 'л', 'm': 'м', 'n': 'н', 'o': 'о', 'p': 'п',
-        'q': 'к', 'r': 'р', 's': 'с', 't': 'т', 'u': 'у', 'v': 'в', 'w': 'в', 'x': 'кс',
-        'y': 'й', 'z': 'з',
-    })
+    _EN_SPAN_RE = re.compile(r'[A-Za-z][A-Za-z0-9._+-]*(?:\s+[A-Za-z][A-Za-z0-9._+-]*)*')
 
     @classmethod
     def _clean_ru_text(cls, text):
@@ -922,6 +907,30 @@ class Tts:
             cleaned = re.sub(a, b, cleaned)
         # Drop emoji/non-BMP symbols that TTS engines can't phonemize cleanly.
         return ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
+
+    @classmethod
+    def _split_ru_en_segments(cls, text):
+        """Split mixed Russian/English text into ('ru'|'en', chunk) segments so Russian stays on
+        Silero and untranslated English names/terms are spoken cleanly by Kokoro without mangling."""
+        cleaned = cls._clean_ru_text(text)
+        if not cleaned:
+            return []
+        segs = []
+        pos = 0
+        for m in cls._EN_SPAN_RE.finditer(cleaned):
+            start, end = m.span()
+            en_tok = m.group(0).rstrip('.,!?;:)')
+            real_end = start + len(en_tok)
+            before = cleaned[pos:start].strip()
+            if before:
+                segs.append(('ru', before))
+            if en_tok:
+                segs.append(('en', en_tok))
+            pos = real_end
+        tail = cleaned[pos:].strip()
+        if tail:
+            segs.append(('ru', tail))
+        return segs
 
     @classmethod
     def _prep_silero_ru_text(cls, text):
@@ -939,20 +948,61 @@ class Tts:
             cleaned = re.sub(r'\b\d{1,9}\b', _num, cleaned)
         except Exception:
             pass
-        # Transliterate common tech terms and remaining ASCII words so Silero doesn't drop them.
-        def _latin(m):
-            w = m.group(0)
-            low = w.lower()
-            if low in cls._RU_LATIN_WORDS:
-                return cls._RU_LATIN_WORDS[low]
-            return low.translate(cls._RU_TRANSLIT)
-        cleaned = re.sub(r'[A-Za-z][A-Za-z0-9_-]*', _latin, cleaned)
-        # Keep only Cyrillic, whitespace, and punctuation Silero understands.
+        # Keep only Cyrillic, whitespace, and punctuation Silero understands (no mangled translit).
         cleaned = re.sub(r'[^А-Яа-яЁё\s.,!?;:\-—–+()«»"]', ' ', cleaned)
         cleaned = re.sub(r'\s+', ' ', cleaned).strip()
         if not re.search(r'[А-Яа-яЁё]', cleaned):
             return ''
         return cleaned
+
+    def _synth_en_segment(self, text):
+        """Speak an untranslated English name/term cleanly with Kokoro EN at natural speed."""
+        if not getattr(self, 'k', None):
+            return np.zeros(0, np.float32)
+        st = self.k.get_voice_style('af_heart')
+        a, sr = self.k.create(text, voice=st, speed=1.05, lang='en-us')
+        a = np.asarray(a, dtype=np.float32)
+        if len(a) > 1 and sr != TTS_RATE:
+            try:
+                import soxr
+                a = soxr.resample(a, sr, TTS_RATE).astype(np.float32)
+            except Exception:
+                a = np.interp(np.linspace(0, len(a) - 1, int(len(a) * TTS_RATE / sr)), np.arange(len(a)), a).astype(np.float32)
+        # Trim leading/trailing silence so the English word sits naturally inside Russian speech.
+        nz = np.where(np.abs(a) > 0.01)[0]
+        if len(nz):
+            pad = int(0.025 * TTS_RATE)
+            a = a[max(0, nz[0] - pad):min(len(a), nz[-1] + pad)]
+        return a
+
+    @staticmethod
+    def _concat_bilingual(parts):
+        """Join (lang, pcm) segments with RMS level matching and gentle edge fades."""
+        valid = [(lang, p) for lang, p in parts if len(p) > 0]
+        if not valid:
+            return np.zeros(0, np.float32)
+        if len(valid) == 1:
+            return np.clip(valid[0][1], -1.0, 1.0).astype(np.float32)
+        ru_rms_vals = [float(np.sqrt(np.mean(p * p) + 1e-12)) for lang, p in valid if lang == 'ru']
+        target_rms = float(np.median(ru_rms_vals)) if ru_rms_vals else None
+        fade_n = min(int(0.01 * TTS_RATE), 240)
+        gap = np.zeros(int(0.035 * TTS_RATE), np.float32)
+        out = []
+        for idx, (lang, p) in enumerate(valid):
+            seg = p.astype(np.float32, copy=True)
+            if lang == 'en' and target_rms is not None:
+                en_rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+                if en_rms > 1e-5:
+                    gain = min(2.0, max(0.35, target_rms / en_rms))
+                    seg *= gain
+            if len(seg) > 2 * fade_n:
+                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                seg[:fade_n] *= ramp
+                seg[-fade_n:] *= ramp[::-1]
+            if idx > 0:
+                out.append(gap)
+            out.append(seg)
+        return np.clip(np.concatenate(out), -1.0, 1.0).astype(np.float32)
 
     def _synth_silero_ru(self, text):
         cleaned = self._prep_silero_ru_text(text)
@@ -1029,7 +1079,18 @@ class Tts:
             a = None
             if RU_TTS_ENGINE in ('auto', 'silero') and getattr(self, 'silero_ru', None) is not None:
                 try:
-                    a, _ = self._synth_silero_ru(text)
+                    segs = self._split_ru_en_segments(text)
+                    if any(lang == 'en' for lang, _ in segs):
+                        parts = []
+                        for lang, chunk in segs:
+                            if lang == 'en':
+                                parts.append(('en', self._synth_en_segment(chunk)))
+                            else:
+                                pcm, _ = self._synth_silero_ru(chunk)
+                                parts.append(('ru', pcm))
+                        a = self._concat_bilingual(parts)
+                    else:
+                        a, _ = self._synth_silero_ru(text)
                 except Exception as e:
                     log(f'tts silero-ru fallback to piper: {e}')
             if a is None and getattr(self, 'piper_ru', None) is not None:

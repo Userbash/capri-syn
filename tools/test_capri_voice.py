@@ -950,11 +950,51 @@ class RussianNaturalTts(unittest.TestCase):
         m_piper.assert_called_once()
         self.assertEqual(len(out), len(fallback))
 
-    def test_silero_text_prep_handles_numbers_and_tech_terms(self):
-        prepped = CV.Tts._prep_silero_ru_text('Basalt и Discord работают на 100 процентов!')
-        self.assertIn('базальт', prepped.lower())
-        self.assertIn('дискорд', prepped.lower())
-        self.assertNotIn('100', prepped)
+    def test_silero_text_prep_handles_numbers_and_drops_mangled_translit(self):
+        prepped = CV.Tts._prep_silero_ru_text('Температура 48 градусов, всё на 100 процентов!')
+        self.assertIn('сорок восемь', prepped.lower())
+        self.assertIn('сто', prepped.lower())
+        self.assertNotIn('48', prepped)
+
+    def test_split_ru_en_segments_switches_cleanly_without_mangling(self):
+        segs = CV.Tts._split_ru_en_segments('Запустила Discord и проверила GitHub на 100 процентов.')
+        self.assertEqual(
+            segs,
+            [
+                ('ru', 'Запустила'),
+                ('en', 'Discord'),
+                ('ru', 'и проверила'),
+                ('en', 'GitHub'),
+                ('ru', 'на 100 процентов.'),
+            ],
+        )
+
+    def test_mixed_ru_en_uses_silero_for_ru_and_kokoro_for_en_words(self):
+        t = self._tts()
+        ru_pcm = CV.np.full(2400, 0.2, CV.np.float32)
+        en_pcm = CV.np.full(1200, 0.4, CV.np.float32)
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'silero'), \
+                mock.patch.object(CV, 'RU_TTS_NATURAL', True), \
+                mock.patch.object(t, '_synth_silero_ru', return_value=(ru_pcm, CV.TTS_RATE)) as m_ru, \
+                mock.patch.object(t, '_synth_en_segment', return_value=en_pcm) as m_en:
+            out = t('Запустила Discord, всё готово!')
+        self.assertEqual(m_ru.call_count, 2)
+        m_en.assert_called_once_with('Discord')
+        self.assertGreater(len(out), 3000)
+        self.assertFalse(CV.np.isnan(out).any())
+        self.assertLessEqual(float(CV.np.max(CV.np.abs(out))), 1.0)
+
+    def test_pure_russian_never_invokes_en_tts(self):
+        t = self._tts()
+        ru_pcm = CV.np.full(2400, 0.2, CV.np.float32)
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'silero'), \
+                mock.patch.object(CV, 'RU_TTS_NATURAL', True), \
+                mock.patch.object(t, '_synth_silero_ru', return_value=(ru_pcm, CV.TTS_RATE)) as m_ru, \
+                mock.patch.object(t, '_synth_en_segment') as m_en:
+            out = t('Температура 48 градусов, всё спокойно.')
+        m_ru.assert_called_once()
+        m_en.assert_not_called()
+        self.assertEqual(len(out), len(ru_pcm))
 
 
 if __name__ == '__main__':

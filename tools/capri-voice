@@ -74,6 +74,7 @@ SOURCE = os.environ.get('CAPRI_VOICE_SOURCE') or None
 SINK = os.environ.get('CAPRI_VOICE_SINK') or None
 PLAYERS = [p for p in os.environ.get('CAPRI_VOICE_PLAYERS', '').split(',') if p]
 DUCK_MATCH = os.environ.get('CAPRI_VOICE_DUCK_MATCH') or None
+IGNORE_CALL_APPS = [s.strip().lower() for s in os.environ.get('CAPRI_VOICE_IGNORE_CALL_APPS', '').split(',') if s.strip()]
 THREADS = int(os.environ.get('CAPRI_VOICE_THREADS', '8'))
 TEST = os.environ.get('CAPRI_VOICE_TEST')   # a test sidecar: never a real (alsa_) or unset source or sink
 # Tests only: the capture stream without node.dont-reconnect, so it can be moved (the watchdog's test).
@@ -1557,8 +1558,8 @@ class Media:
             return False
         if (pr.get('media.role') or '').lower() in NEVER_DUCK_ROLES:
             return False
-        low = f'{app} {binary}'.lower()
-        if any(i and i in low for i in self.ignore):
+        low = ' '.join(str(pr.get(k) or '') for k in ('application.name', 'application.process.binary', 'pipewire.access.portal.app_id', 'node.name')).lower()
+        if any(i and i in low for i in (*self.ignore, *IGNORE_CALL_APPS)):
             return False
         return not DUCK_MATCH or DUCK_MATCH in name
 
@@ -1811,13 +1812,19 @@ def locked_hint():
     return False
 
 
-def other_capture(items, sources):
-    """Another app capturing a real source (not a monitor): a call, a recorder. Ours, and level
-    meters, don't count."""
+def other_capture(items, sources, ignore_apps=None):
+    """Another app capturing a real source (not a monitor): a call, a recorder. Ours, level
+    meters, and apps listed in CAPRI_VOICE_IGNORE_CALL_APPS don't count."""
+    ignore = IGNORE_CALL_APPS if ignore_apps is None else [s.strip().lower() for s in ignore_apps if s.strip()]
     for o in items:
         pr = o.get('properties', {})
         if pr.get('application.name') == 'capri-voice' or pr.get('media.name') == 'Peak detect' or pr.get('stream.monitor') == 'true':
             continue
+        if ignore:
+            ident = ' '.join(str(pr.get(k) or '') for k in (
+                'application.name', 'application.process.binary', 'pipewire.access.portal.app_id', 'node.name')).lower()
+            if any(tok in ident for tok in ignore):
+                continue
         src = sources.get(o.get('source'))
         if src is None or src.get('name', '').endswith('.monitor') or src.get('properties', {}).get('device.class') == 'monitor':
             continue

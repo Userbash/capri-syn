@@ -848,5 +848,57 @@ class WindowsSmoke(unittest.TestCase):
                     self.assertIsInstance(r, list)
 
 
+class IgnoreCallApps(unittest.TestCase):
+    """CAPRI_VOICE_IGNORE_CALL_APPS lets specific capture apps (e.g. Discord on EasyEffects)
+    run alongside Capri without blocking wake-word, handsfree, or TTS, while still detecting
+    other real calls and preventing Capri from ducking those apps."""
+
+    def _sources(self):
+        return {
+            82: {'index': 82, 'name': 'easyeffects_source', 'properties': {'device.class': 'Audio/Source'}},
+            55: {'index': 55, 'name': 'alsa_input.usb-dm30', 'properties': {'device.class': 'Audio/Source'}},
+        }
+
+    def _discord_out(self):
+        return {
+            'source': 82,
+            'properties': {
+                'application.name': 'WEBRTC VoiceEngine',
+                'application.process.binary': 'Discord',
+                'pipewire.access.portal.app_id': 'com.discordapp.Discord',
+                'media.name': 'recStream',
+                'node.name': 'WEBRTC VoiceEngine',
+            },
+        }
+
+    def test_discord_blocked_by_default_and_allowed_when_ignored(self):
+        sources = self._sources()
+        discord = self._discord_out()
+        zoom = {'source': 55, 'properties': {'application.name': 'Zoom', 'application.process.binary': 'zoom'}}
+
+        self.assertEqual(CV.other_capture([discord], sources, ignore_apps=[]), 'WEBRTC VoiceEngine')
+        self.assertIsNone(CV.other_capture([discord], sources, ignore_apps=['discord']))
+        self.assertIsNone(CV.other_capture([discord], sources, ignore_apps=['webrtc voiceengine']))
+        self.assertIsNone(CV.other_capture([discord], sources, ignore_apps=['com.discordapp.discord']))
+        # Another non-ignored call app must still be detected!
+        self.assertEqual(CV.other_capture([discord, zoom], sources, ignore_apps=['discord']), 'Zoom')
+
+    def test_ignored_call_app_is_not_ducked(self):
+        m = object.__new__(CV.Media)
+        m.ignore = []
+        si = {
+            'index': 21011,
+            'properties': {
+                'application.name': 'WEBRTC VoiceEngine',
+                'application.process.binary': 'Discord',
+                'media.name': 'playStream',
+            },
+        }
+        with mock.patch.object(CV, 'IGNORE_CALL_APPS', ['discord']):
+            self.assertFalse(m.eligible(si))
+        with mock.patch.object(CV, 'IGNORE_CALL_APPS', []):
+            self.assertTrue(m.eligible(si))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

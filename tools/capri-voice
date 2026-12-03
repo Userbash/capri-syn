@@ -75,6 +75,11 @@ SINK = os.environ.get('CAPRI_VOICE_SINK') or None
 PLAYERS = [p for p in os.environ.get('CAPRI_VOICE_PLAYERS', '').split(',') if p]
 DUCK_MATCH = os.environ.get('CAPRI_VOICE_DUCK_MATCH') or None
 IGNORE_CALL_APPS = [s.strip().lower() for s in os.environ.get('CAPRI_VOICE_IGNORE_CALL_APPS', '').split(',') if s.strip()]
+RU_TTS_ENGINE = os.environ.get('CAPRI_VOICE_RU_TTS', 'auto').strip().lower() or 'auto'
+RU_TTS_VOICE = os.environ.get('CAPRI_VOICE_RU_VOICE', 'ru-RU-SvetlanaNeural').strip() or 'ru-RU-SvetlanaNeural'
+RU_TTS_RATE = os.environ.get('CAPRI_VOICE_RU_RATE', '+5%').strip() or '+5%'
+RU_TTS_PITCH = os.environ.get('CAPRI_VOICE_RU_PITCH', '+0Hz').strip() or '+0Hz'
+RU_TTS_NATURAL = os.environ.get('CAPRI_VOICE_RU_NATURAL', '1').strip() != '0'
 THREADS = int(os.environ.get('CAPRI_VOICE_THREADS', '8'))
 TEST = os.environ.get('CAPRI_VOICE_TEST')   # a test sidecar: never a real (alsa_) or unset source or sink
 # Tests only: the capture stream without node.dont-reconnect, so it can be moved (the watchdog's test).
@@ -878,18 +883,66 @@ class Tts:
                 log(f'tts piper-ru loaded in {now_ms() - t_ru:.0f} ms (ru_RU-irina-medium.onnx, CPU)')
             except Exception as e:
                 log(f'tts piper-ru unavailable: {e}')
+        self.edge_ru = False
+        if not TEST and RU_TTS_ENGINE in ('auto', 'edge') and shutil.which('ffmpeg'):
+            try:
+                import edge_tts  # noqa: F401
+                self.edge_ru = True
+                log(f'tts edge-ru ready ({RU_TTS_VOICE}, rate={RU_TTS_RATE}, pitch={RU_TTS_PITCH}, natural={RU_TTS_NATURAL})')
+            except Exception as e:
+                log(f'tts edge-ru unavailable: {e}')
         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
             f'pitch {"rubberband" if self.rubberband else "in-model"})')
 
-    def _synth_piper_ru(self, text, speed=SPEED):
+    @staticmethod
+    def _clean_ru_text(text):
         cleaned = strip_markup(text)
         for a, b in SAY_FIX_RU:
             cleaned = re.sub(a, b, cleaned)
-        # Drop emoji/non-BMP symbols that espeak-ng/piper can't phonemize cleanly.
-        cleaned = ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
+        # Drop emoji/non-BMP symbols that TTS engines can't phonemize cleanly.
+        return ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
+
+    def _synth_edge_ru(self, text):
+        cleaned = self._clean_ru_text(text)
         if not cleaned:
             return np.zeros(0, np.float32), TTS_RATE
-        length_scale = max(0.75, min(1.25, 1.0 / max(float(speed), 0.5)))
+        import asyncio
+        import aiohttp
+        import edge_tts
+
+        async def _fetch():
+            orig_conn = aiohttp.TCPConnector
+            def _ipv4_conn(*a, **kw):
+                kw.setdefault('family', socket.AF_INET)
+                return orig_conn(*a, **kw)
+            aiohttp.TCPConnector = _ipv4_conn
+            try:
+                comm = edge_tts.Communicate(cleaned, RU_TTS_VOICE, rate=RU_TTS_RATE, pitch=RU_TTS_PITCH)
+                buf = bytearray()
+                async for ch in comm.stream():
+                    if ch.get('type') == 'audio' and ch.get('data'):
+                        buf.extend(ch['data'])
+                return bytes(buf)
+            finally:
+                aiohttp.TCPConnector = orig_conn
+
+        mp3 = asyncio.run(asyncio.wait_for(_fetch(), timeout=8.0))
+        if not mp3:
+            raise RuntimeError('edge-tts returned empty audio')
+        proc = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'mp3', '-i', 'pipe:0',
+             '-f', 'f32le', '-ac', '1', '-ar', str(TTS_RATE), 'pipe:1'],
+            input=mp3, capture_output=True, timeout=5.0,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(f'ffmpeg decode failed ({proc.returncode}): {proc.stderr.decode(errors="ignore").strip()}')
+        return np.frombuffer(proc.stdout, dtype=np.float32).copy(), TTS_RATE
+
+    def _synth_piper_ru(self, text, speed=1.0):
+        cleaned = self._clean_ru_text(text)
+        if not cleaned:
+            return np.zeros(0, np.float32), TTS_RATE
+        length_scale = max(0.85, min(1.25, 1.0 / max(float(speed), 0.5)))
         sr = int(getattr(getattr(self.piper_ru, 'config', None), 'sample_rate', 22050))
         if hasattr(self.piper_ru, 'synthesize_stream_raw'):
             raw = b''.join(self.piper_ru.synthesize_stream_raw(cleaned, length_scale=length_scale))
@@ -938,15 +991,24 @@ class Tts:
         `pace`: "stretch" (Kokoro at speed 1, the time scaled by 1/speed in the rubberband pass)
         or "model" (Kokoro's own speed); without rubberband it is always "model"."""
         v = parse_voice(voice)
-        if getattr(self, 'piper_ru', None) is not None and CYRILLIC_RE.search(text):
-            a, _ = self._synth_piper_ru(text, speed=speed)
-            if v['clean'] and len(a):
-                a = clean_fx(a)
-            if v['glitch'] and len(a):
-                a = glitch(a)
-            if gap_before > 0 and len(a):
-                a = np.concatenate([np.zeros(int(max(0.0, gap_before - edge_silence(a)[0]) * TTS_RATE), np.float32), a])
-            return a
+        if CYRILLIC_RE.search(text) and (getattr(self, 'edge_ru', False) or getattr(self, 'piper_ru', None) is not None):
+            a = None
+            if RU_TTS_ENGINE in ('auto', 'edge') and getattr(self, 'edge_ru', False):
+                try:
+                    a, _ = self._synth_edge_ru(text)
+                except Exception as e:
+                    log(f'tts edge-ru fallback to piper: {e}')
+            if a is None and getattr(self, 'piper_ru', None) is not None:
+                a, _ = self._synth_piper_ru(text, speed=1.0 if RU_TTS_NATURAL else speed)
+            if a is not None:
+                if not RU_TTS_NATURAL:
+                    if v['clean'] and len(a):
+                        a = clean_fx(a)
+                    if v['glitch'] and len(a):
+                        a = glitch(a)
+                if gap_before > 0 and len(a):
+                    a = np.concatenate([np.zeros(int(max(0.0, gap_before - edge_silence(a)[0]) * TTS_RATE), np.float32), a])
+                return a
         tempo = 1.0
         if pace == 'stretch' and self.rubberband and abs(speed - 1.0) > 1e-3:
             tempo, speed = 1.0 / speed, 1.0

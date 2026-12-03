@@ -900,5 +900,56 @@ class IgnoreCallApps(unittest.TestCase):
             self.assertTrue(m.eligible(si))
 
 
+class RussianNaturalTts(unittest.TestCase):
+    """Russian TTS uses natural neural Edge voices when available, skips robotic FX by default,
+    and falls back cleanly to offline Piper if the network is unavailable."""
+
+    def _tts(self):
+        t = object.__new__(CV.Tts)
+        t.edge_ru = True
+        t.piper_ru = object()
+        t._styles = {}
+        t._shift_off = False
+        return t
+
+    def test_edge_ru_primary_used_without_robotic_fx(self):
+        t = self._tts()
+        sample = CV.np.full(2400, 0.2, CV.np.float32)
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'edge'), \
+                mock.patch.object(CV, 'RU_TTS_NATURAL', True), \
+                mock.patch.object(t, '_synth_edge_ru', return_value=(sample, CV.TTS_RATE)) as m_edge, \
+                mock.patch.object(t, '_synth_piper_ru') as m_piper, \
+                mock.patch.object(CV, 'clean_fx', side_effect=AssertionError('clean_fx must not run')) as _, \
+                mock.patch.object(CV, 'glitch', side_effect=AssertionError('glitch must not run')) as _:
+            out = t('Привет! Проверка живого голоса.')
+        m_edge.assert_called_once()
+        m_piper.assert_not_called()
+        self.assertEqual(len(out), len(sample))
+
+    def test_edge_ru_falls_back_to_piper_on_network_error(self):
+        t = self._tts()
+        fallback = CV.np.full(1600, 0.15, CV.np.float32)
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'auto'), \
+                mock.patch.object(CV, 'RU_TTS_NATURAL', True), \
+                mock.patch.object(t, '_synth_edge_ru', side_effect=RuntimeError('offline')) as m_edge, \
+                mock.patch.object(t, '_synth_piper_ru', return_value=(fallback, CV.TTS_RATE)) as m_piper, \
+                redirect_stderr(io.StringIO()):
+            out = t('Проверка резервного локального голоса.')
+        m_edge.assert_called_once()
+        m_piper.assert_called_once()
+        self.assertEqual(len(out), len(fallback))
+
+    def test_piper_only_mode_skips_edge(self):
+        t = self._tts()
+        fallback = CV.np.full(1200, 0.1, CV.np.float32)
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'piper'), \
+                mock.patch.object(t, '_synth_edge_ru') as m_edge, \
+                mock.patch.object(t, '_synth_piper_ru', return_value=(fallback, CV.TTS_RATE)) as m_piper:
+            out = t('Только локальный синтез.')
+        m_edge.assert_not_called()
+        m_piper.assert_called_once()
+        self.assertEqual(len(out), len(fallback))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

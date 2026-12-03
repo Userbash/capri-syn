@@ -1,6 +1,10 @@
+import http.client
+import http.server
 import importlib.machinery
 import importlib.util
+import json
 import pathlib
+import threading
 import unittest
 
 BRIDGE_PATH = pathlib.Path(__file__).resolve().parent / "capri-basalt-bridge"
@@ -8,6 +12,25 @@ loader = importlib.machinery.SourceFileLoader("capri_basalt_bridge", str(BRIDGE_
 spec = importlib.util.spec_from_loader(loader.name, loader)
 bridge = importlib.util.module_from_spec(spec)
 loader.exec_module(bridge)
+
+
+def _start_servers(upstream_handler_cls, max_body_bytes=None):
+    upstream_srv = bridge.ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler_cls)
+    u_port = upstream_srv.server_address[1]
+    u_thread = threading.Thread(target=upstream_srv.serve_forever, daemon=True)
+    u_thread.start()
+
+    kwargs = {}
+    if max_body_bytes is not None:
+        kwargs["max_body_bytes"] = max_body_bytes
+    bridge_srv = bridge.ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        bridge.make_handler(f"http://127.0.0.1:{u_port}", **kwargs),
+    )
+    b_port = bridge_srv.server_address[1]
+    b_thread = threading.Thread(target=bridge_srv.serve_forever, daemon=True)
+    b_thread.start()
+    return upstream_srv, bridge_srv, b_port
 
 
 class CapriBasaltBridgeTest(unittest.TestCase):
@@ -57,6 +80,190 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertEqual(out[-1]["content"], "latest question")
         # Never start conversation with an orphaned tool message.
         self.assertNotEqual(out[1]["role"], "tool")
+
+    def test_default_max_body_bytes_is_16_mib(self):
+        self.assertEqual(bridge.MAX_BODY_BYTES, 16 * 1024 * 1024)
+
+    def test_body_limit_under_exact_over_and_chunked(self):
+        hits = []
+
+        class OkUpstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n)
+                hits.append(len(body))
+                resp = json.dumps({"ok": True, "size": len(body)}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        limit = 256
+        u_srv, b_srv, b_port = _start_servers(OkUpstream, max_body_bytes=limit)
+        try:
+            # 1. Under limit -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.request("POST", "/v1/other", body=b"a" * (limit - 1), headers={"Content-Type": "application/octet-stream"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            conn.close()
+
+            # 2. Exact limit -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.request("POST", "/v1/other", body=b"b" * limit, headers={"Content-Type": "application/octet-stream"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            conn.close()
+
+            # 3. Over limit -> 413 (upstream not called)
+            before = len(hits)
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.request("POST", "/v1/other", body=b"c" * (limit + 1), headers={"Content-Type": "application/octet-stream"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 413)
+            r.read()
+            conn.close()
+            self.assertEqual(len(hits), before)
+
+            # 4. Invalid Content-Length -> 400
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.putrequest("POST", "/v1/other")
+            conn.putheader("Content-Length", "-5")
+            conn.endheaders()
+            r = conn.getresponse()
+            self.assertEqual(r.status, 400)
+            r.read()
+            conn.close()
+
+            # 5. Chunked streaming under/exact limit -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.putrequest("POST", "/v1/other")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            half = limit // 2
+            conn.send(f"{half:x}\r\n".encode() + b"x" * half + b"\r\n")
+            conn.send(f"{limit - half:x}\r\n".encode() + b"y" * (limit - half) + b"\r\n0\r\n\r\n")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            data = json.loads(r.read().decode())
+            self.assertEqual(data["size"], limit)
+            conn.close()
+
+            # 6. Chunked streaming over limit -> 413 (upstream not called)
+            before = len(hits)
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.putrequest("POST", "/v1/other")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(f"{half:x}\r\n".encode() + b"x" * half + b"\r\n")
+            conn.send(f"{limit:x}\r\n".encode() + b"y" * limit + b"\r\n0\r\n\r\n")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 413)
+            r.read()
+            conn.close()
+            self.assertEqual(len(hits), before)
+        finally:
+            b_srv.shutdown()
+            b_srv.server_close()
+            u_srv.shutdown()
+            u_srv.server_close()
+
+    def test_retry_contract_overflow_stop_and_non_retryable(self):
+        state = {"mode": "recover", "calls": 0}
+
+        class MockBasalt(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(n)
+                state["calls"] += 1
+                mode = state["mode"]
+                if mode == "recover" and state["calls"] == 1:
+                    err = b'{"error":{"message":"prompt exceeds the context window (65536)"}}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if mode == "always_overflow":
+                    err = b'{"error":{"message":"prompt exceeds the context window (65536)"}}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                if mode in ("bad_param_400", "auth_401", "err_500"):
+                    code = {"bad_param_400": 400, "auth_401": 401, "err_500": 500}[mode]
+                    err = b'{"error":{"message":"non-retryable failure"}}'
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                ok = b'{"choices":[{"message":{"content":"ok"}}]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(ok)))
+                self.end_headers()
+                self.wfile.write(ok)
+
+        u_srv, b_srv, b_port = _start_servers(MockBasalt)
+        big_payload = json.dumps({
+            "model": "Qwen3.8-Flash-Next-UD-IQ2_XS",
+            "messages": [
+                {"role": "system", "content": "You are Capri."},
+                {"role": "user", "content": "hello " * 100},
+                {"role": "assistant", "content": "world " * 100},
+                {"role": "user", "content": "latest"},
+            ],
+        }).encode()
+        try:
+            # 1. Transient context overflow -> retried ONCE -> 200 OK
+            state.update(mode="recover", calls=0)
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.request("POST", "/v1/chat/completions", body=big_payload, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            r.read()
+            conn.close()
+            self.assertEqual(state["calls"], 2)
+
+            # 2. Persistent context overflow -> stops after 1 retry (max 2 calls), returns 400
+            state.update(mode="always_overflow", calls=0)
+            conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+            conn.request("POST", "/v1/chat/completions", body=big_payload, headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 400)
+            r.read()
+            conn.close()
+            self.assertLessEqual(state["calls"], 2)
+
+            # 3. Non-retryable 400, 401, 500 -> NEVER retried (exactly 1 upstream call)
+            for mode, want in [("bad_param_400", 400), ("auth_401", 401), ("err_500", 500)]:
+                state.update(mode=mode, calls=0)
+                conn = http.client.HTTPConnection("127.0.0.1", b_port, timeout=5)
+                conn.request("POST", "/v1/chat/completions", body=big_payload, headers={"Content-Type": "application/json"})
+                r = conn.getresponse()
+                self.assertEqual(r.status, want, mode)
+                r.read()
+                conn.close()
+                self.assertEqual(state["calls"], 1, f"{mode} must not be retried")
+        finally:
+            b_srv.shutdown()
+            b_srv.server_close()
+            u_srv.shutdown()
+            u_srv.server_close()
 
 
 if __name__ == "__main__":

@@ -1839,15 +1839,7 @@ enum Said {
     Answer,
 }
 
-/// Whether her model has credentials, as far as she can tell without asking it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Creds {
-    /// Not read, or not hers to decide (another provider, a remote broker, an unreadable file).
-    Unknown,
-    Have,
-    /// None for the provider (its name, as `Trouble::NoBrain` says it).
-    Missing(Option<&'static str>),
-}
+pub use crate::creds::Creds;
 
 /// A failed turn she can explain in her own words. The daemon's text is written for a terminal
 /// (it names slash commands the Line doesn't have, and the bubble cut it mid-word); these are

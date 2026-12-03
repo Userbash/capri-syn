@@ -9,7 +9,15 @@
 //! through `--socket` (an ssh-forwarded remote one) isn't read at all: its files and its pid are
 //! another machine's (`session::Options::local`).
 
-use crate::session::Creds;
+/// Whether her model has credentials, as far as she can tell without asking it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Creds {
+    /// Not read, or not hers to decide (another provider, a remote broker, an unreadable file).
+    Unknown,
+    Have,
+    /// None for the provider (its name, as `Trouble::NoBrain` says it).
+    Missing(Option<&'static str>),
+}
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};

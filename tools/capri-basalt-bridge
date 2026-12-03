@@ -30,6 +30,8 @@ DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
 DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:8080")
 # Keep ~21.5K tokens of headroom inside Basalt's 65536-token context window (leaves room for MCP tools + answer).
 CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "44000"))
+# Cap incoming HTTP request bodies at 16 MiB to protect host RAM from runaway local clients.
+MAX_BODY_BYTES = int(os.environ.get("CAPRI_BASALT_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 
 _TIKTOKEN_ENC = None
 try:
@@ -193,7 +195,63 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def make_handler(upstream: str):
+class PayloadTooLargeError(Exception):
+    """Raised when an incoming request body exceeds MAX_BODY_BYTES."""
+
+
+class BadRequestError(Exception):
+    """Raised when Content-Length or Transfer-Encoding framing is invalid."""
+
+
+def read_request_body(rfile: Any, headers: Any, max_bytes: int = MAX_BODY_BYTES) -> bytes:
+    """Read an HTTP request body enforcing `max_bytes` for both Content-Length and chunked transfer."""
+    te = (headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        out = bytearray()
+        while True:
+            line = rfile.readline(65536)
+            if not line:
+                raise BadRequestError("unexpected EOF in chunked body")
+            size_hex = line.split(b";", 1)[0].strip()
+            try:
+                chunk_size = int(size_hex, 16)
+            except ValueError as exc:
+                raise BadRequestError("invalid chunk size") from exc
+            if chunk_size < 0:
+                raise BadRequestError("negative chunk size")
+            if chunk_size == 0:
+                # Consume trailing headers up to empty CRLF line.
+                while True:
+                    trailer = rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if len(out) + chunk_size > max_bytes:
+                raise PayloadTooLargeError(f"chunked request body exceeds {max_bytes} bytes")
+            data = rfile.read(chunk_size)
+            if len(data) != chunk_size:
+                raise BadRequestError("truncated chunk data")
+            out.extend(data)
+            crlf = rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                raise BadRequestError("missing chunk terminator")
+        return bytes(out)
+
+    raw_len = headers.get("Content-Length")
+    if raw_len is None or raw_len.strip() == "":
+        return b""
+    try:
+        length = int(raw_len.strip())
+    except ValueError as exc:
+        raise BadRequestError("invalid Content-Length") from exc
+    if length < 0:
+        raise BadRequestError("negative Content-Length")
+    if length > max_bytes:
+        raise PayloadTooLargeError(f"request body ({length} bytes) exceeds {max_bytes} bytes")
+    return rfile.read(length) if length > 0 else b""
+
+
+def make_handler(upstream: str, max_body_bytes: int = MAX_BODY_BYTES):
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -244,8 +302,14 @@ def make_handler(upstream: str):
             self._proxy_passthrough("GET", b"")
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            body = self.rfile.read(length) if length > 0 else b""
+            try:
+                body = read_request_body(self.rfile, self.headers, max_bytes=max_body_bytes)
+            except PayloadTooLargeError as exc:
+                self._send_json(413, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
+            except BadRequestError as exc:
+                self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+                return
             # Rewrite `model` field from Synaps slug back to Basalt raw model ID and guard 64K context.
             if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/completions") or self.path.startswith("/v1/messages"):
                 payload = None
@@ -285,7 +349,9 @@ def make_handler(upstream: str):
                 if resp.status == 400 and retry_payload is not None:
                     err_body = resp.read()
                     if b"exceeds the context window" in err_body.lower():
-                        trimmed, dropped = trim_messages_for_context(retry_payload, budget_tokens=int(CONTEXT_BUDGET_TOKENS * 0.6))
+                        cur_est = _estimate_tokens(retry_payload)
+                        retry_budget = min(int(CONTEXT_BUDGET_TOKENS * 0.6), max(1, int(cur_est * 0.6)))
+                        trimmed, dropped = trim_messages_for_context(retry_payload, budget_tokens=retry_budget)
                         if dropped > 0:
                             self.log_message("context overflow retry: trimmed %d more messages", dropped)
                             conn.close()

@@ -1278,6 +1278,11 @@ impl Os {
         self.desk.pointer()
     }
 
+    /// Record the latest global pointer coordinates (device px) from a GPUI mouse event.
+    pub fn note_pointer(&self, x: i32, y: i32) {
+        self.desk.note_pointer(x, y);
+    }
+
     /// Where the pointer was for a frame drawn at `at` (`track.rs`: resampled from the
     /// poller's changes), else a fresh read.
     pub fn pointer_at(&self, at: Instant) -> Result<(f32, f32)> {

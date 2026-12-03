@@ -1,26 +1,30 @@
-//! Native Wayland (`zwlr_layer_shell_v1`) desktop & stage backend for KDE Plasma (KWin)
-//! and other non-Hyprland Wayland compositors.
+//! Universal native Wayland (`zwlr_layer_shell_v1`) desktop & stage backend for KDE Plasma (KWin),
+//! Sway, River, Niri, Wayfire, LabWC, COSMIC, and other `zwlr_layer_shell_v1` compositors.
 //!
-//! Uses the vendored GPUI `layer_ctl` (`PATCHES.md` PL-1..PL-4) for positioning, click-through
-//! input regions, and native Wayland `KeyboardInteractivity::Exclusive` / `None` focus so chat
-//! text input, Cyrillic layouts, IME (fcitx5), and mouse drag work natively without XWayland.
+//! Uses only proven libraries already locked in the workspace:
+//! - `gpui_linux::layer_ctl` (`PATCHES.md` PL-1..PL-4) for positioning, click-through input regions,
+//!   and native `KeyboardInteractivity::Exclusive` / `None` focus (Cyrillic, fcitx5 IME, Ctrl+V, Enter).
+//! - `wayland-client` (`wl_output`) for universal Wayland monitor discovery across desktops, with
+//!   KDE `kscreen-doctor -j` preferred when available for fractional scaling (`1.25`, `1.5`, etc.).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use gpui_kit::{Bounds, Pixels, Window, WindowKind, WindowOptions, point, px, size};
 use gpui_linux::layer_ctl::{self, Commit};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::Deserialize;
+use wayland_client::protocol::{wl_output, wl_registry};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::linux;
 use super::{Caps, Desktop, FxZ, Hint, Monitor, PointerRead, Role, SessionEv, ShapeRect, Stage, Tray, TrayEv, TrayIcon, Visible, Win, WinId, WinRect};
 
-/// Parsed output descriptor from KDE `kscreen-doctor -j` (or fallback).
 #[derive(Clone, Debug)]
 struct WlMon {
     x: i32,
@@ -34,25 +38,12 @@ struct WlMon {
 
 impl WlMon {
     fn monitor(&self) -> Monitor {
-        Monitor {
-            x: self.x,
-            y: self.y,
-            w: self.w,
-            h: self.h,
-            primary: self.primary,
-        }
+        Monitor { x: self.x, y: self.y, w: self.w, h: self.h, primary: self.primary }
     }
 
     fn work_area(&self) -> Monitor {
-        // Reserve a modest bottom margin (44 logical px -> device px) for a KDE Plasma panel.
         let panel_px = (44.0 * self.scale).round() as i32;
-        Monitor {
-            x: self.x,
-            y: self.y,
-            w: self.w,
-            h: (self.h - panel_px).max(200),
-            primary: self.primary,
-        }
+        Monitor { x: self.x, y: self.y, w: self.w, h: (self.h - panel_px).max(200), primary: self.primary }
     }
 }
 
@@ -124,20 +115,82 @@ fn parse_kscreen_json(raw: &str) -> Vec<WlMon> {
                 .filter(|&r| r > 1.0)
                 .unwrap_or(60.0);
             let primary = o.primary.unwrap_or(!has_primary && Some(o.id) == first_id);
-            Some(WlMon {
-                x: pos.x,
-                y: pos.y,
-                w: sz.width,
-                h: sz.height,
-                scale,
-                refresh_rate,
-                primary,
-            })
+            Some(WlMon { x: pos.x, y: pos.y, w: sz.width, h: sz.height, scale, refresh_rate, primary })
         })
         .collect()
 }
 
+// ---- Universal Wayland wl_output discovery (works on Sway, River, Niri, Wayfire, LabWC, COSMIC, KDE) ----
+
+#[derive(Default)]
+struct WlOutputState {
+    outputs: HashMap<u32, WlMon>,
+    bound: Vec<wl_output::WlOutput>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for WlOutputState {
+    fn event(state: &mut Self, registry: &wl_registry::WlRegistry, event: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_registry::Event::Global { name, interface, version } = event
+            && interface == "wl_output"
+        {
+            let out = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
+            state.outputs.insert(name, WlMon { x: 0, y: 0, w: 0, h: 0, scale: 1.0, refresh_rate: 60.0, primary: false });
+            state.bound.push(out);
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for WlOutputState {
+    fn event(state: &mut Self, _: &wl_output::WlOutput, event: wl_output::Event, &id: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(m) = state.outputs.get_mut(&id) else { return };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                m.x = x;
+                m.y = y;
+            }
+            wl_output::Event::Mode { flags, width, height, refresh } => {
+                if let WEnum::Value(f) = flags
+                    && f.contains(wl_output::Mode::Current)
+                {
+                    m.w = width;
+                    m.h = height;
+                    if refresh > 0 {
+                        m.refresh_rate = refresh as f32 / 1000.0;
+                    }
+                }
+            }
+            wl_output::Event::Scale { factor } if factor > 0 => {
+                m.scale = factor as f32;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn query_wl_outputs() -> Vec<WlMon> {
+    let Ok(conn) = Connection::connect_to_env() else { return Vec::new() };
+    let mut queue = conn.new_event_queue::<WlOutputState>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut state = WlOutputState::default();
+    if queue.roundtrip(&mut state).is_err() || queue.roundtrip(&mut state).is_err() {
+        return Vec::new();
+    }
+    let mut keys: Vec<u32> = state.outputs.keys().copied().collect();
+    keys.sort_unstable();
+    let mut mons: Vec<WlMon> = keys
+        .into_iter()
+        .filter_map(|k| state.outputs.remove(&k))
+        .filter(|m| m.w > 0 && m.h > 0)
+        .collect();
+    if let Some(first) = mons.first_mut() {
+        first.primary = true;
+    }
+    mons
+}
+
 fn query_monitors() -> Vec<WlMon> {
+    // 1. On KDE Plasma, kscreen-doctor reports exact fractional scaling (e.g. 1.25).
     if let Ok(out) = Command::new("kscreen-doctor").arg("-j").output()
         && out.status.success()
         && let Ok(s) = std::str::from_utf8(&out.stdout)
@@ -147,24 +200,34 @@ fn query_monitors() -> Vec<WlMon> {
             return ms;
         }
     }
-    vec![WlMon {
-        x: 0,
-        y: 0,
-        w: 1920,
-        h: 1080,
-        scale: 1.0,
-        refresh_rate: 60.0,
-        primary: true,
-    }]
+    // 2. Universal Wayland protocol wl_output fallback (Sway, River, Niri, Wayfire, LabWC, COSMIC, etc.).
+    let wl = query_wl_outputs();
+    if !wl.is_empty() {
+        return wl;
+    }
+    vec![WlMon { x: 0, y: 0, w: 1920, h: 1080, scale: 1.0, refresh_rate: 60.0, primary: true }]
 }
 
 pub struct WaylandDesktop {
     next_id: AtomicU32,
+    pointer: Arc<Mutex<Option<(i32, i32)>>>,
+    mons_cache: Mutex<Option<(Instant, Vec<WlMon>)>>,
 }
 
 impl WaylandDesktop {
     fn mons(&self) -> Vec<WlMon> {
-        query_monitors()
+        let now = Instant::now();
+        if let Ok(g) = self.mons_cache.lock()
+            && let Some((t, cached)) = g.as_ref()
+            && now.duration_since(*t) < Duration::from_secs(2)
+        {
+            return cached.clone();
+        }
+        let fresh = query_monitors();
+        if let Ok(mut g) = self.mons_cache.lock() {
+            *g = Some((now, fresh.clone()));
+        }
+        fresh
     }
 
     fn output_at(&self, cx: f32, cy: f32) -> ((i32, i32), f32) {
@@ -252,11 +315,18 @@ impl Desktop for WaylandDesktop {
     }
 
     fn pointer(&self) -> Result<(i32, i32)> {
-        bail!("wayland: global pointer query unavailable")
+        self.pointer.lock().ok().and_then(|g| *g).context("wayland: pointer position not recorded yet")
+    }
+
+    fn note_pointer(&self, x: i32, y: i32) {
+        if let Ok(mut g) = self.pointer.lock() {
+            *g = Some((x, y));
+        }
     }
 
     fn pointer_reader(&self) -> Result<PointerRead> {
-        Ok(Box::new(|| None))
+        let ptr = self.pointer.clone();
+        Ok(Box::new(move || ptr.lock().ok().and_then(|g| *g)))
     }
 
     fn idle_ms(&self) -> Option<u32> {
@@ -359,7 +429,10 @@ impl Stage for WaylandStage {
             other => bail!("not a Wayland window ({other:?}): GPUI and the Wayland backend disagree"),
         };
         let ns = namespace(role);
-        let (output, scale) = self.dressed.borrow().get(ns).copied().unwrap_or(((0, 0), 1.0));
+        let (output, dressed_scale) = self.dressed.borrow().get(ns).copied().unwrap_or(((0, 0), 1.0));
+        // Use GPUI's live window scale_factor so input regions and margins match Avatar's layout.sf 1:1.
+        let win_sf = window.scale_factor();
+        let scale = if win_sf > 0.1 { win_sf } else { dressed_scale };
         let id = self.desk.alloc_id();
         self.surfaces.borrow_mut().insert(id, Surface { ptr, ns, output, scale });
         if role == Role::Fx {
@@ -437,9 +510,6 @@ impl Stage for WaylandStage {
     fn fx_hide_all(&self) {}
     fn flush(&self) {}
 
-    /// Native Wayland `zwlr_layer_surface_v1::set_keyboard_interactivity(Exclusive)`:
-    /// KWin Wayland hands keyboard focus directly to the layer surface (supporting Cyrillic,
-    /// fcitx5 IME, Ctrl+V, Backspace, Enter natively).
     fn grab_keyboard(&self, s: WinId) -> Result<()> {
         let s = self.surface(s).context("not one of her surfaces")?;
         if !layer_ctl::set_keyboard_interactivity(s.ptr, layer_ctl::KeyboardInteractivity::Exclusive) {
@@ -459,7 +529,11 @@ pub fn connect() -> Result<(Arc<WaylandDesktop>, WaylandStage)> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
         bail!("wayland: WAYLAND_DISPLAY is unset");
     }
-    let desk = Arc::new(WaylandDesktop { next_id: AtomicU32::new(1) });
+    let desk = Arc::new(WaylandDesktop {
+        next_id: AtomicU32::new(1),
+        pointer: Arc::new(Mutex::new(None)),
+        mons_cache: Mutex::new(None),
+    });
     let stage = WaylandStage {
         desk: desk.clone(),
         surfaces: RefCell::default(),
@@ -503,5 +577,20 @@ mod tests {
     #[test]
     fn margins_convert_device_px_to_logical_px() {
         assert_eq!(compute_margins((0, 0), 1.25, 1250, 625), [500, 0, 0, 1000]);
+    }
+
+    #[test]
+    fn note_pointer_feeds_pointer_and_pointer_reader_for_drag() {
+        let desk = WaylandDesktop {
+            next_id: AtomicU32::new(1),
+            pointer: Arc::new(Mutex::new(None)),
+            mons_cache: Mutex::new(None),
+        };
+        assert!(desk.pointer().is_err());
+        let mut read = desk.pointer_reader().unwrap();
+        assert_eq!(read(), None);
+        desk.note_pointer(640, 480);
+        assert_eq!(desk.pointer().unwrap(), (640, 480));
+        assert_eq!(read(), Some((640, 480)));
     }
 }

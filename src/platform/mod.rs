@@ -454,6 +454,9 @@ pub trait Desktop: Send + Sync {
     /// `w` asks for fullscreen.
     fn is_fullscreen(&self, w: WinId) -> bool;
     fn pointer(&self) -> Result<(i32, i32)>;
+    /// Feed a known global pointer position (device px) from window motion events;
+    /// used on Wayland compositors without global pointer query IPC.
+    fn note_pointer(&self, _x: i32, _y: i32) {}
     /// The primary (left) button is down now, as the server has it; None: the backend can't
     /// tell (`Os::press_lost` then never fires).
     fn primary_down(&self) -> Option<bool> {

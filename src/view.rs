@@ -6166,7 +6166,11 @@ impl Avatar {
         }
         match ev.button {
             MouseButton::Left => {
-                let root = self.os.pointer().unwrap_or((0, 0));
+                let sf = self.layout.sf;
+                let at = self.os.shown_at();
+                let ev_root = (at.0 + (f32::from(ev.position.x) * sf) as i32, at.1 + (f32::from(ev.position.y) * sf) as i32);
+                self.os.note_pointer(ev_root.0, ev_root.1);
+                let root = self.os.pointer().unwrap_or(ev_root);
                 // Caught mid-flight: held again at once.
                 let now = Instant::now();
                 let caught = self.rag_catch(self.local(ev.position), now);
@@ -6196,6 +6200,10 @@ impl Avatar {
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let sf = self.layout.sf;
+        let at = self.os.shown_at();
+        let root = (at.0 + (f32::from(ev.position.x) * sf) as i32, at.1 + (f32::from(ev.position.y) * sf) as i32);
+        self.os.note_pointer(root.0, root.1);
         if ev.pressed_button.is_none() {
             self.hover_pointer(ev.position);
         }
@@ -6214,9 +6222,6 @@ impl Avatar {
         }
         // Before the drag starts the window hasn't moved since the press: the event's
         // position is exact, from where the window is (a move asked for may be held).
-        let sf = self.layout.sf;
-        let at = self.os.shown_at();
-        let root = (at.0 + (f32::from(ev.position.x) * sf) as i32, at.1 + (f32::from(ev.position.y) * sf) as i32);
         let (dx, dy) = (root.0 - p.root.0, root.1 - p.root.1);
         if dx * dx + dy * dy < 25 {
             return;

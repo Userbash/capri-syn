@@ -76,9 +76,7 @@ PLAYERS = [p for p in os.environ.get('CAPRI_VOICE_PLAYERS', '').split(',') if p]
 DUCK_MATCH = os.environ.get('CAPRI_VOICE_DUCK_MATCH') or None
 IGNORE_CALL_APPS = [s.strip().lower() for s in os.environ.get('CAPRI_VOICE_IGNORE_CALL_APPS', '').split(',') if s.strip()]
 RU_TTS_ENGINE = os.environ.get('CAPRI_VOICE_RU_TTS', 'auto').strip().lower() or 'auto'
-RU_TTS_VOICE = os.environ.get('CAPRI_VOICE_RU_VOICE', 'ru-RU-SvetlanaNeural').strip() or 'ru-RU-SvetlanaNeural'
-RU_TTS_RATE = os.environ.get('CAPRI_VOICE_RU_RATE', '+5%').strip() or '+5%'
-RU_TTS_PITCH = os.environ.get('CAPRI_VOICE_RU_PITCH', '+0Hz').strip() or '+0Hz'
+RU_TTS_VOICE = os.environ.get('CAPRI_VOICE_RU_VOICE', 'xenia').strip() or 'xenia'
 RU_TTS_NATURAL = os.environ.get('CAPRI_VOICE_RU_NATURAL', '1').strip() != '0'
 THREADS = int(os.environ.get('CAPRI_VOICE_THREADS', '8'))
 TEST = os.environ.get('CAPRI_VOICE_TEST')   # a test sidecar: never a real (alsa_) or unset source or sink
@@ -883,60 +881,96 @@ class Tts:
                 log(f'tts piper-ru loaded in {now_ms() - t_ru:.0f} ms (ru_RU-irina-medium.onnx, CPU)')
             except Exception as e:
                 log(f'tts piper-ru unavailable: {e}')
-        self.edge_ru = False
-        if not TEST and RU_TTS_ENGINE in ('auto', 'edge') and shutil.which('ffmpeg'):
+        self.silero_ru = None
+        silero_model = f'{MODELS}/silero_ru.pt'
+        if not TEST and RU_TTS_ENGINE in ('auto', 'silero') and os.path.exists(silero_model):
             try:
-                import edge_tts  # noqa: F401
-                self.edge_ru = True
-                log(f'tts edge-ru ready ({RU_TTS_VOICE}, rate={RU_TTS_RATE}, pitch={RU_TTS_PITCH}, natural={RU_TTS_NATURAL})')
+                t_s = now_ms()
+                import torch
+                torch.set_num_threads(min(THREADS, 6))
+                imp = torch.package.PackageImporter(silero_model)
+                m = imp.load_pickle('tts_models', 'model')
+                m.to(torch.device('cpu'))
+                self.silero_ru = m
+                log(f'tts silero-ru loaded in {now_ms() - t_s:.0f} ms (silero_ru.pt, speaker={RU_TTS_VOICE}, CPU)')
             except Exception as e:
-                log(f'tts edge-ru unavailable: {e}')
+                log(f'tts silero-ru unavailable: {e}')
         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
             f'pitch {"rubberband" if self.rubberband else "in-model"})')
 
-    @staticmethod
-    def _clean_ru_text(text):
+    _RU_LATIN_WORDS = {
+        'capri': 'капри', 'basalt': 'базальт', 'synaps': 'синапс', 'discord': 'дискорд',
+        'github': 'гитхаб', 'rust': 'раст', 'linux': 'линукс', 'bazzite': 'баззайт',
+        'docker': 'докер', 'podman': 'подман', 'pipewire': 'пайпвайр', 'wayland': 'вэйланд',
+        'easyeffects': 'изиэффектс', 'python': 'пайтон', 'systemd': 'системд', 'mcp': 'эмсипи',
+        'tts': 'тэтээс', 'stt': 'эстэтэ', 'gpu': 'джипию', 'cpu': 'сипию', 'vram': 'видеопамять',
+        'api': 'апи', 'http': 'аштитипи', 'ssh': 'эсэсэйч', 'vpn': 'випиэн', 'ok': 'окей',
+        'windows': 'виндовс', 'nvidia': 'энвидиа', 'silero': 'силеро', 'piper': 'пайпер',
+        'node1': 'нода один', 'node2': 'нода два', 'orca': 'орка', 'strata': 'страта',
+    }
+    _RU_TRANSLIT = str.maketrans({
+        'a': 'а', 'b': 'б', 'c': 'к', 'd': 'д', 'e': 'е', 'f': 'ф', 'g': 'г', 'h': 'х',
+        'i': 'и', 'j': 'дж', 'k': 'к', 'l': 'л', 'm': 'м', 'n': 'н', 'o': 'о', 'p': 'п',
+        'q': 'к', 'r': 'р', 's': 'с', 't': 'т', 'u': 'у', 'v': 'в', 'w': 'в', 'x': 'кс',
+        'y': 'й', 'z': 'з',
+    })
+
+    @classmethod
+    def _clean_ru_text(cls, text):
         cleaned = strip_markup(text)
         for a, b in SAY_FIX_RU:
             cleaned = re.sub(a, b, cleaned)
         # Drop emoji/non-BMP symbols that TTS engines can't phonemize cleanly.
         return ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
 
-    def _synth_edge_ru(self, text):
-        cleaned = self._clean_ru_text(text)
+    @classmethod
+    def _prep_silero_ru_text(cls, text):
+        cleaned = cls._clean_ru_text(text)
+        if not cleaned:
+            return ''
+        # Convert integers to Russian words so Silero v5 pronounces numbers naturally.
+        try:
+            from num2words import num2words
+            def _num(m):
+                try:
+                    return num2words(int(m.group(0)), lang='ru')
+                except Exception:
+                    return m.group(0)
+            cleaned = re.sub(r'\b\d{1,9}\b', _num, cleaned)
+        except Exception:
+            pass
+        # Transliterate common tech terms and remaining ASCII words so Silero doesn't drop them.
+        def _latin(m):
+            w = m.group(0)
+            low = w.lower()
+            if low in cls._RU_LATIN_WORDS:
+                return cls._RU_LATIN_WORDS[low]
+            return low.translate(cls._RU_TRANSLIT)
+        cleaned = re.sub(r'[A-Za-z][A-Za-z0-9_-]*', _latin, cleaned)
+        # Keep only Cyrillic, whitespace, and punctuation Silero understands.
+        cleaned = re.sub(r'[^А-Яа-яЁё\s.,!?;:\-—–+()«»"]', ' ', cleaned)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        if not re.search(r'[А-Яа-яЁё]', cleaned):
+            return ''
+        return cleaned
+
+    def _synth_silero_ru(self, text):
+        cleaned = self._prep_silero_ru_text(text)
         if not cleaned:
             return np.zeros(0, np.float32), TTS_RATE
-        import asyncio
-        import aiohttp
-        import edge_tts
-
-        async def _fetch():
-            orig_conn = aiohttp.TCPConnector
-            def _ipv4_conn(*a, **kw):
-                kw.setdefault('family', socket.AF_INET)
-                return orig_conn(*a, **kw)
-            aiohttp.TCPConnector = _ipv4_conn
-            try:
-                comm = edge_tts.Communicate(cleaned, RU_TTS_VOICE, rate=RU_TTS_RATE, pitch=RU_TTS_PITCH)
-                buf = bytearray()
-                async for ch in comm.stream():
-                    if ch.get('type') == 'audio' and ch.get('data'):
-                        buf.extend(ch['data'])
-                return bytes(buf)
-            finally:
-                aiohttp.TCPConnector = orig_conn
-
-        mp3 = asyncio.run(asyncio.wait_for(_fetch(), timeout=8.0))
-        if not mp3:
-            raise RuntimeError('edge-tts returned empty audio')
-        proc = subprocess.run(
-            ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-f', 'mp3', '-i', 'pipe:0',
-             '-f', 'f32le', '-ac', '1', '-ar', str(TTS_RATE), 'pipe:1'],
-            input=mp3, capture_output=True, timeout=5.0,
+        sr = 48000
+        speaker = RU_TTS_VOICE if RU_TTS_VOICE in getattr(self.silero_ru, 'speakers', ('xenia', 'kseniya', 'baya', 'aidar', 'eugene')) else 'xenia'
+        audio = self.silero_ru.apply_tts(
+            text=cleaned, speaker=speaker, sample_rate=sr, put_accent=True, put_yo=True,
         )
-        if proc.returncode != 0 or not proc.stdout:
-            raise RuntimeError(f'ffmpeg decode failed ({proc.returncode}): {proc.stderr.decode(errors="ignore").strip()}')
-        return np.frombuffer(proc.stdout, dtype=np.float32).copy(), TTS_RATE
+        a = np.asarray(audio.detach().cpu().numpy() if hasattr(audio, 'detach') else audio, dtype=np.float32)
+        if len(a) > 1 and sr != TTS_RATE:
+            try:
+                import soxr
+                a = soxr.resample(a, sr, TTS_RATE).astype(np.float32)
+            except Exception:
+                a = np.interp(np.linspace(0, len(a) - 1, int(len(a) * TTS_RATE / sr)), np.arange(len(a)), a).astype(np.float32)
+        return a, TTS_RATE
 
     def _synth_piper_ru(self, text, speed=1.0):
         cleaned = self._clean_ru_text(text)
@@ -991,13 +1025,13 @@ class Tts:
         `pace`: "stretch" (Kokoro at speed 1, the time scaled by 1/speed in the rubberband pass)
         or "model" (Kokoro's own speed); without rubberband it is always "model"."""
         v = parse_voice(voice)
-        if CYRILLIC_RE.search(text) and (getattr(self, 'edge_ru', False) or getattr(self, 'piper_ru', None) is not None):
+        if CYRILLIC_RE.search(text) and (getattr(self, 'silero_ru', None) is not None or getattr(self, 'piper_ru', None) is not None):
             a = None
-            if RU_TTS_ENGINE in ('auto', 'edge') and getattr(self, 'edge_ru', False):
+            if RU_TTS_ENGINE in ('auto', 'silero') and getattr(self, 'silero_ru', None) is not None:
                 try:
-                    a, _ = self._synth_edge_ru(text)
+                    a, _ = self._synth_silero_ru(text)
                 except Exception as e:
-                    log(f'tts edge-ru fallback to piper: {e}')
+                    log(f'tts silero-ru fallback to piper: {e}')
             if a is None and getattr(self, 'piper_ru', None) is not None:
                 a, _ = self._synth_piper_ru(text, speed=1.0 if RU_TTS_NATURAL else speed)
             if a is not None:

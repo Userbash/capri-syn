@@ -266,5 +266,29 @@ class CapriBasaltBridgeTest(unittest.TestCase):
             u_srv.server_close()
 
 
+    def test_trim_preserves_kv_cache_anchor_across_turns(self) -> None:
+        orig_budget, orig_target = bridge.CONTEXT_BUDGET_TOKENS, bridge.CONTEXT_TRIM_TARGET
+        bridge._TRIM_ANCHOR = None
+        bridge.CONTEXT_BUDGET_TOKENS = 200
+        bridge.CONTEXT_TRIM_TARGET = 100
+        try:
+            msgs = [{"role": "system", "content": "sys"}]
+            for i in range(10):
+                msgs.append({"role": "user", "content": f"turn-{i} " + ("word " * 12)})
+            trimmed1, dropped1 = bridge.trim_messages_for_context({"messages": msgs}, budget_tokens=200)
+            self.assertGreater(dropped1, 0)
+            first_kept_1 = trimmed1["messages"][1]["content"]
+
+            # Add one more short user turn: must keep the exact same prefix anchor so KV cache hits!
+            msgs2 = msgs + [{"role": "user", "content": "short followup"}]
+            trimmed2, dropped2 = bridge.trim_messages_for_context({"messages": msgs2}, budget_tokens=200)
+            self.assertEqual(dropped2, dropped1)
+            self.assertEqual(trimmed2["messages"][1]["content"], first_kept_1)
+        finally:
+            bridge.CONTEXT_BUDGET_TOKENS = orig_budget
+            bridge.CONTEXT_TRIM_TARGET = orig_target
+            bridge._TRIM_ANCHOR = None
+
+
 if __name__ == "__main__":
     unittest.main()

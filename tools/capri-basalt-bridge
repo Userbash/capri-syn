@@ -28,8 +28,10 @@ from typing import Any
 DEFAULT_LISTEN_HOST = os.environ.get("CAPRI_BASALT_BRIDGE_HOST", "127.0.0.1")
 DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
 DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:8080")
-# Keep ~21.5K tokens of headroom inside Basalt's 65536-token context window (leaves room for MCP tools + answer).
-CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "44000"))
+# Keep voice-session prompt compact (~16K max, trimmed in blocks down to ~10K) so Basalt's KV cache
+# stays warm across 15-20 turns instead of re-prefilling 48K tokens on every turn.
+CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "16000"))
+CONTEXT_TRIM_TARGET = int(os.environ.get("CAPRI_BASALT_TRIM_TARGET", "10000"))
 # Cap incoming HTTP request bodies at 16 MiB to protect host RAM from runaway local clients.
 MAX_BODY_BYTES = int(os.environ.get("CAPRI_BASALT_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 
@@ -44,6 +46,12 @@ except Exception:
 INFERENCE_LOCK = threading.Lock()
 _SLUG_CACHE_LOCK = threading.Lock()
 _SLUG_TO_RAW: dict[str, str] = {}
+_TRIM_ANCHOR_LOCK = threading.Lock()
+_TRIM_ANCHOR: str | None = None
+
+
+def _group_anchor(group: list[dict[str, Any]]) -> str:
+    return json.dumps(group[0], sort_keys=True, ensure_ascii=False) if group else ""
 
 
 def slugify_model_id(raw_id: str) -> str:
@@ -127,15 +135,40 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int = CONT
 
     sys_cost = tools_cost + _estimate_tokens(sys_msgs)
     group_costs = [_estimate_tokens(g) for g in groups]
+
+    # KV-cache-friendly hysteresis: if we already trimmed earlier and keeping from the same
+    # anchor turn still fits under `budget_tokens`, keep that exact prefix so Basalt reuses KV cache.
+    global _TRIM_ANCHOR
+    with _TRIM_ANCHOR_LOCK:
+        anchor = _TRIM_ANCHOR
+    if anchor:
+        for idx, g in enumerate(groups):
+            if _group_anchor(g) == anchor:
+                if sys_cost + sum(group_costs[idx:]) <= budget_tokens:
+                    kept = groups[idx:]
+                    new_conv = [m for grp in kept for m in grp]
+                    dropped = len(conv_msgs) - len(new_conv)
+                    if dropped > 0:
+                        updated = dict(payload)
+                        updated["messages"] = sys_msgs + new_conv
+                        return updated, dropped
+                    return payload, 0
+                break
+
+    # Otherwise trim in a block down to target_budget (hysteresis headroom for subsequent turns).
+    target_budget = min(budget_tokens, CONTEXT_TRIM_TARGET) if budget_tokens >= CONTEXT_BUDGET_TOKENS else budget_tokens
     kept: list[list[dict[str, Any]]] = []
     used = sys_cost
     # Walk from newest to oldest, always keeping at least the latest turn.
     for g, cost in reversed(list(zip(groups, group_costs))):
-        if kept and used + cost > budget_tokens:
+        if kept and used + cost > target_budget:
             break
         kept.append(g)
         used += cost
     kept.reverse()
+    if kept:
+        with _TRIM_ANCHOR_LOCK:
+            _TRIM_ANCHOR = _group_anchor(kept[0])
     new_conv = [m for g in kept for m in g]
     dropped = len(conv_msgs) - len(new_conv)
     if dropped <= 0:

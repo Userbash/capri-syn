@@ -821,18 +821,29 @@ impl Stage for Arc<X11> {
         self.conn.flush().ok();
     }
 
-    /// SetInputFocus (override-redirect windows never get it from the WM).
+    /// SetInputFocus + XGrabKeyboard: override-redirect windows never get focus from the WM,
+    /// and under XWayland (e.g. KWin Wayland) SetInputFocus alone cannot pull keyboard events
+    /// from a native Wayland client without grabbing the keyboard while the input box is open.
     fn grab_keyboard(&self, s: WinId) -> Result<()> {
         self.conn.set_input_focus(xproto::InputFocus::PARENT, s, x11rb::CURRENT_TIME)?;
+        let _ = self.conn.grab_keyboard(
+            false,
+            s,
+            x11rb::CURRENT_TIME,
+            xproto::GrabMode::ASYNC,
+            xproto::GrabMode::ASYNC,
+        );
         self.conn.flush()?;
         Ok(())
     }
 
-    /// Hand the keyboard to `to` (closing or unmapping `s` lets the WM pick otherwise).
+    /// Release any active X11 keyboard grab and hand input focus back to `to` when known.
     fn release_keyboard(&self, _s: WinId, to: Option<WinId>) -> Result<()> {
+        let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
         if let Some(to) = to {
-            self.grab_keyboard(to)?;
+            let _ = self.conn.set_input_focus(xproto::InputFocus::PARENT, to, x11rb::CURRENT_TIME);
         }
+        self.conn.flush()?;
         Ok(())
     }
 }

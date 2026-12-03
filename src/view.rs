@@ -5426,8 +5426,8 @@ impl Avatar {
             let acts = s.link.set_typing(false, Instant::now());
             self.run_acts(acts);
         }
-        if restore && let Some(w) = i.prev {
-            self.os.release_keyboard(self.os.body(), Some(w)).ok();
+        if restore {
+            self.os.release_keyboard(self.os.body(), i.prev).ok();
         }
     }
 
@@ -5534,9 +5534,7 @@ impl Avatar {
                 }
             }
             _ => {
-                if let Some(c) = &k.key_char
-                    && !ctrl
-                    && !c.chars().any(char::is_control)
+                if let Some(c) = keystroke_insert_text(&k.key, k.key_char.as_deref(), ctrl, k.modifiers.alt)
                     && i.text.chars().count() < INPUT_MAX
                 {
                     i.text.push_str(c);
@@ -5553,6 +5551,21 @@ impl Avatar {
     pub fn ground(&self) -> (i32, i32) {
         (self.origin.0 + self.layout.ground_x, self.origin.1 + self.layout.ground_y)
     }
+}
+
+/// Extract printable text to insert into the chat input box from a GPUI keystroke.
+/// Falls back to single-character `key` when XKB/IME leaves `key_char` empty.
+fn keystroke_insert_text<'a>(key: &'a str, key_char: Option<&'a str>, ctrl: bool, alt: bool) -> Option<&'a str> {
+    if ctrl || alt {
+        return None;
+    }
+    let candidate = key_char
+        .filter(|s| !s.is_empty())
+        .or_else(|| (key.chars().count() == 1).then_some(key))?;
+    (!candidate.chars().any(char::is_control)).then_some(candidate)
+}
+
+impl Avatar {
 
     /// Keep the avatar (not the bubble area) in the work area under it (the monitor minus
     /// docks); feet no lower than its bottom edge.
@@ -12024,5 +12037,17 @@ mod music_carry_tests {
         assert_eq!(back.map(|m| m.until), Some(Some(until)));
         assert!(music(t0, Some(until), false).after_carry(until, false, false).is_none());
         assert!(music(t0, Some(until), false).after_carry(t0 + Duration::from_secs(11), false, false).is_none());
+    }
+
+    #[test]
+    fn keystroke_insert_text_accepts_cyrillic_and_single_char_fallback() {
+        use crate::view::keystroke_insert_text;
+        assert_eq!(keystroke_insert_text("a", Some("ф"), false, false), Some("ф"));
+        assert_eq!(keystroke_insert_text("п", None, false, false), Some("п"));
+        assert_eq!(keystroke_insert_text("a", None, false, false), Some("a"));
+        assert_eq!(keystroke_insert_text("enter", None, false, false), None);
+        assert_eq!(keystroke_insert_text("v", Some("v"), true, false), None);
+        assert_eq!(keystroke_insert_text("x", Some("x"), false, true), None);
+        assert_eq!(keystroke_insert_text("a", Some("\x1b"), false, false), None);
     }
 }

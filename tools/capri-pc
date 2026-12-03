@@ -11,6 +11,7 @@ Usage:
   capri-pc logs <unit> [--system] [--lines N] [--errors]
   capri-pc diagnose <unit> [--system]           Inspect service state, errors, and remediation hints
   capri-pc services [failed|status <unit>|restart <unit> [--apply]]
+  capri-pc elevate <cmd> [args...] [--apply]    Run an allowlisted admin command via KDE Polkit GUI (never asks password in chat)
   capri-pc fix [list|<recipe> [--apply]]        Safe, reversible Linux fixes (dry-run by default)
   capri-pc files [find <dir> <glob>|large <dir> [--limit N]|backup <path>]
   capri-pc volume [get|set N%|up N%|down N%|mute|unmute|toggle]
@@ -105,6 +106,20 @@ PROTECTED_UNITS = {
     "plasma-plasmashell.service",
     "sddm",
     "sddm.service",
+}
+
+ALLOWED_ELEVATE_COMMANDS = {
+    "systemctl",
+    "journalctl",
+    "rpm-ostree",
+    "ujust",
+    "flatpak",
+    "firewall-cmd",
+    "dnf",
+    "nmcli",
+    "resolvectl",
+    "timedatectl",
+    "hostnamectl",
 }
 
 UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
@@ -421,6 +436,62 @@ def cmd_services(args: list[str]) -> int:
     return 2
 
 
+def cmd_elevate(args: list[str]) -> int:
+    """Run an allowlisted administrative Linux command via the desktop Polkit GUI dialog (`pkexec`)
+    or `sudo -A` (`ksshaskpass`), preceded by a desktop notification. Never reads passwords from chat."""
+    if not args:
+        print("usage: capri-pc elevate <allowed_cmd> [args...] [--apply]", file=sys.stderr)
+        return 2
+    apply = "--apply" in args
+    cmd_args = [a for a in args if a != "--apply"]
+    if not cmd_args:
+        print("usage: capri-pc elevate <allowed_cmd> [args...] [--apply]", file=sys.stderr)
+        return 2
+    prog = Path(cmd_args[0]).name
+    if prog not in ALLOWED_ELEVATE_COMMANDS:
+        print(
+            f"refused: '{prog}' is not in the safe elevation allowlist ({', '.join(sorted(ALLOWED_ELEVATE_COMMANDS))})",
+            file=sys.stderr,
+        )
+        return 3
+    if prog == "systemctl":
+        for tok in cmd_args[1:]:
+            if not tok.startswith("-") and _is_protected_unit(tok):
+                print(f"refused: '{tok}' is a protected critical unit", file=sys.stderr)
+                return 3
+    summary = " ".join(cmd_args)
+    if not apply:
+        print(f"dry-run [elevate]: would request Polkit GUI auth for `{summary}` (pass --apply to execute)")
+        return 0
+    if shutil.which("notify-send"):
+        _run(
+            [
+                "notify-send",
+                "-a",
+                "Capri",
+                "-u",
+                "normal",
+                "Запрос прав администратора",
+                f"Подтвердите в системном окне: {summary}",
+            ],
+            timeout=3.0,
+        )
+    if shutil.which("pkexec"):
+        r = _run(["pkexec", *cmd_args], timeout=120.0)
+    elif shutil.which("sudo") and shutil.which("ksshaskpass"):
+        env = os.environ.copy()
+        env["SUDO_ASKPASS"] = shutil.which("ksshaskpass") or "/usr/bin/ksshaskpass"
+        r = subprocess.run(["sudo", "-A", *cmd_args], env=env, capture_output=True, text=True, timeout=120.0, check=False)
+    else:
+        print("error: neither pkexec nor sudo+ksshaskpass is available for GUI elevation", file=sys.stderr)
+        return 1
+    if r.stdout.strip():
+        print(r.stdout.strip())
+    if r.returncode != 0 and r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
 def cmd_fix(args: list[str]) -> int:
     if not args or args[0].lower() == "list":
         for name, spec in FIX_RECIPES.items():
@@ -714,6 +785,8 @@ def main() -> int:
         return cmd_diagnose(rest)
     if cmd == "services":
         return cmd_services(rest)
+    if cmd == "elevate":
+        return cmd_elevate(rest)
     if cmd == "fix":
         return cmd_fix(rest)
     if cmd == "files":

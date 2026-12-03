@@ -172,6 +172,34 @@ class CapriPcSecurityAndTddTest(unittest.TestCase):
             self.assertEqual(self.pc.cmd_volume(["set", "999%"]), 0)
         self.assertIn("150%", m_run.call_args_list[0][0][0])
 
+    def test_elevate_defaults_to_dry_run_and_uses_pkexec_with_apply(self) -> None:
+        out = io.StringIO()
+        with mock.patch.object(self.pc, "_run") as m_run, redirect_stdout(out):
+            rc = self.pc.cmd_elevate(["systemctl", "restart", "uupd.service"])
+        self.assertEqual(rc, 0)
+        self.assertIn("dry-run", out.getvalue().lower())
+        m_run.assert_not_called()
+
+        out2 = io.StringIO()
+        ok = subprocess.CompletedProcess([], 0, "ok\n", "")
+        with mock.patch.object(self.pc, "_run", return_value=ok) as m_run2, \
+                mock.patch.object(self.pc.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}"), \
+                redirect_stdout(out2):
+            rc2 = self.pc.cmd_elevate(["systemctl", "restart", "uupd.service", "--apply"])
+        self.assertEqual(rc2, 0)
+        calls = [c[0][0] for c in m_run2.call_args_list]
+        self.assertTrue(any(c[0] == "notify-send" for c in calls), f"expected notify-send before pkexec: {calls}")
+        self.assertTrue(any(c[0] == "pkexec" and "uupd.service" in c for c in calls), f"expected pkexec call: {calls}")
+
+    def test_elevate_blocks_dangerous_commands_and_protected_units(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.pc.cmd_elevate(["bash", "-c", "id", "--apply"]), 3)
+            self.assertEqual(self.pc.cmd_elevate(["rm", "-rf", "/", "--apply"]), 3)
+            self.assertEqual(self.pc.cmd_elevate(["dd", "if=/dev/zero", "--apply"]), 3)
+            self.assertEqual(self.pc.cmd_elevate(["systemctl", "restart", "dbus.service", "--apply"]), 3)
+            self.assertEqual(self.pc.cmd_elevate(["systemctl", "stop", "sddm.service", "--apply"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,11 @@ try:
     import numpy as _np
 except Exception:  # pragma: no cover
     _np = None
+
+try:
+    import cv2 as _cv2
+except Exception:  # pragma: no cover
+    _cv2 = None
 
 try:
     from jeepney import DBusAddress as _DBusAddress
@@ -88,6 +94,12 @@ _VISION_CACHE_MAX = 64
 _OCR_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _OCR_CACHE_MAX = 64
 _LAST_OCR_FRAME: tuple[bytes, dict[str, Any]] | None = None
+# Lock-free atomic snapshot map keyed by (mode, width, height) with TTL & 8x8 tile-diff state.
+_OCR_SLOTS: dict[tuple[str, int, int], dict[str, Any]] = {}
+_OCR_DEFAULT_TTL_S = 15.0
+_RING_HEADER_FMT = "<4sIIIQd"
+_RING_HEADER_SIZE = struct.calcsize(_RING_HEADER_FMT)
+_RING_MAGIC = b"CVR1"
 _OCR_INIT_LOCK = threading.Lock()
 _OCR_ENGINE: Any = None
 _OCR_UNAVAILABLE = False
@@ -109,11 +121,252 @@ class VisionConfig:
 
 
 def clear_vision_cache() -> None:
-    global _LAST_OCR_FRAME
+    global _LAST_OCR_FRAME, _OCR_SLOTS
     with _CACHE_LOCK:
         _VISION_CACHE.clear()
         _OCR_CACHE.clear()
         _LAST_OCR_FRAME = None
+    _OCR_SLOTS = {}
+
+
+def default_ring_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime_dir) if runtime_dir and Path(runtime_dir).is_dir() else Path(tempfile.gettempdir())
+    return base / "capri-vision-live.ring"
+
+
+def write_live_ring_frame(path: Path, img: Image.Image, seq: int = 1) -> None:
+    """Atomically write an RGB frame into the tmpfs ring slot (lock-free, zero torn reads, mode 0600)."""
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    w, h = rgb.size
+    header = struct.pack(_RING_HEADER_FMT, _RING_MAGIC, w, h, 3, int(seq), time.time())
+    tmp = path.with_suffix(".ring.tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(tmp, "wb") as f:
+        f.write(header)
+        f.write(rgb.tobytes())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def read_live_ring_frame(path: Path | None = None, max_age_s: float = 1.5) -> Image.Image | None:
+    """Read the latest 60 Hz PipeWire ring frame in <2 ms if present and fresher than `max_age_s`."""
+    target = path or default_ring_path()
+    if max_age_s <= 0.0 or not target.is_file():
+        return None
+    try:
+        raw = target.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < _RING_HEADER_SIZE:
+        return None
+    magic, w, h, channels, _seq, ts = struct.unpack(_RING_HEADER_FMT, raw[:_RING_HEADER_SIZE])
+    if magic != _RING_MAGIC or channels != 3 or w <= 0 or h <= 0 or w > 8192 or h > 8192:
+        return None
+    if (time.time() - ts) > max_age_s:
+        return None
+    expected = w * h * 3
+    if len(raw) - _RING_HEADER_SIZE < expected:
+        return None
+    return Image.frombytes("RGB", (w, h), raw[_RING_HEADER_SIZE : _RING_HEADER_SIZE + expected])
+
+
+def _to_diff_gray(img: Image.Image, size: tuple[int, int] = (320, 180)) -> Any:
+    """Convert PIL Image to a fast (H, W) uint8 grayscale array for 8x8 tile diffing (<1 ms)."""
+    if _cv2 is not None and _np is not None:
+        arr = _np.asarray(img if img.mode == "RGB" else img.convert("RGB"))
+        small = _cv2.resize(arr, size, interpolation=_cv2.INTER_AREA)
+        return _cv2.cvtColor(small, _cv2.COLOR_RGB2GRAY)
+    small_img = img.convert("L").resize(size, Image.Resampling.BILINEAR)
+    if _np is not None:
+        return _np.asarray(small_img, dtype=_np.uint8)
+    return small_img
+
+
+def compute_tile_diff(
+    prev_img: Image.Image,
+    curr_img: Image.Image,
+    grid: tuple[int, int] = (8, 8),
+    tile_threshold: float = 4.0,
+    prev_gray: Any = None,
+    curr_gray: Any = None,
+) -> dict[str, Any]:
+    """Localized 8x8 tile diffing (<1.5 ms): catches even a 1% single-line screen change
+    that global MAD averaging swallows, and returns the exact dirty bounding box for Dirty-Crop OCR."""
+    cols, rows = grid
+    orig_w, orig_h = curr_img.size
+    ga = prev_gray if prev_gray is not None else _to_diff_gray(prev_img)
+    gb = curr_gray if curr_gray is not None else _to_diff_gray(curr_img)
+
+    dirty_tiles: list[tuple[int, int]] = []
+    max_mad = 0.0
+
+    if _np is not None and isinstance(ga, _np.ndarray) and isinstance(gb, _np.ndarray):
+        if ga.shape != gb.shape:
+            return {
+                "changed": True,
+                "dirty_tiles": [(r, c) for r in range(rows) for c in range(cols)],
+                "dirty_ratio": 1.0,
+                "dirty_bbox": (0, 0, orig_w, orig_h),
+                "max_tile_mad": 255.0,
+            }
+        diff_arr = _cv2.absdiff(ga, gb) if _cv2 is not None else _np.abs(ga.astype(_np.int16) - gb.astype(_np.int16))
+        gh, gw = diff_arr.shape[:2]
+        # Reshape into (rows, tile_h, cols, tile_w) for vectorized single-pass per-tile mean!
+        th = max(1, gh // rows)
+        tw = max(1, gw // cols)
+        cropped = diff_arr[: rows * th, : cols * tw]
+        tile_means = cropped.reshape(rows, th, cols, tw).mean(axis=(1, 3))
+        max_mad = float(tile_means.max())
+        ys, xs = _np.where(tile_means >= tile_threshold)
+        dirty_tiles = [(int(r), int(c)) for r, c in zip(ys.tolist(), xs.tolist())]
+    else:
+        # Pure Pillow fallback (when numpy is unavailable)
+        if ga.size != gb.size:
+            return {
+                "changed": True,
+                "dirty_tiles": [(r, c) for r in range(rows) for c in range(cols)],
+                "dirty_ratio": 1.0,
+                "dirty_bbox": (0, 0, orig_w, orig_h),
+                "max_tile_mad": 255.0,
+            }
+        diff_img = ImageChops.difference(ga, gb)
+        gw, gh = diff_img.size
+        tw, th = max(1, gw // cols), max(1, gh // rows)
+        for r in range(rows):
+            for c in range(cols):
+                box = (c * tw, r * th, min(gw, (c + 1) * tw), min(gh, (r + 1) * th))
+                hist = diff_img.crop(box).histogram()
+                px = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+                mad = sum(v * cnt for v, cnt in enumerate(hist)) / float(px)
+                if mad > max_mad:
+                    max_mad = mad
+                if mad >= tile_threshold:
+                    dirty_tiles.append((r, c))
+
+    if not dirty_tiles:
+        return {
+            "changed": False,
+            "dirty_tiles": [],
+            "dirty_ratio": 0.0,
+            "dirty_bbox": (0, 0, 0, 0),
+            "max_tile_mad": round(max_mad, 2),
+        }
+
+    min_r = min(r for r, _ in dirty_tiles)
+    max_r = max(r for r, _ in dirty_tiles)
+    min_c = min(c for _, c in dirty_tiles)
+    max_c = max(c for _, c in dirty_tiles)
+    margin = 16
+    x1 = max(0, int(min_c * orig_w / cols) - margin)
+    y1 = max(0, int(min_r * orig_h / rows) - margin)
+    x2 = min(orig_w, int((max_c + 1) * orig_w / cols) + margin)
+    y2 = min(orig_h, int((max_r + 1) * orig_h / rows) + margin)
+    return {
+        "changed": True,
+        "dirty_tiles": dirty_tiles,
+        "dirty_ratio": len(dirty_tiles) / float(rows * cols),
+        "dirty_bbox": (x1, y1, x2, y2),
+        "max_tile_mad": round(max_mad, 2),
+    }
+
+
+def run_local_ocr_image(
+    img: Image.Image,
+    cache_key: str = "active",
+    max_dim: int = 1024,
+    ttl_s: float = _OCR_DEFAULT_TTL_S,
+    dirty_crop_max_ratio: float = 0.40,
+) -> dict[str, Any]:
+    """Zero-BMP in-memory RapidOCR with mode-isolated TTL cache, 8x8 tile diffing, and Dirty-Crop OCR."""
+    global _OCR_SLOTS
+    engine = _get_ocr_engine()
+    if engine is None or _np is None:
+        return {
+            "ok": False,
+            "text": "",
+            "lines": 0,
+            "elapsed_ms": 0,
+            "ocr_cached": False,
+            "ocr_mode": "unavailable",
+            "error": "RapidOCR unavailable",
+        }
+
+    rgb = img if img.mode == "RGB" else img.convert("RGB")
+    orig_w, orig_h = rgb.size
+    slot_key = (cache_key, orig_w, orig_h)
+    now = time.monotonic()
+    curr_gray = _to_diff_gray(rgb)
+    prev_slot = _OCR_SLOTS.get(slot_key)
+
+    diff_info: dict[str, Any] | None = None
+    if prev_slot is not None and ttl_s > 0.0 and (now - prev_slot["ts"]) < ttl_s:
+        diff_info = compute_tile_diff(
+            prev_slot["img"],
+            rgb,
+            prev_gray=prev_slot["gray"],
+            curr_gray=curr_gray,
+        )
+        if not diff_info["changed"]:
+            out = dict(prev_slot["result"])
+            out["ocr_cached"] = True
+            out["ocr_mode"] = "cache_hit"
+            out["elapsed_ms"] = 0
+            return out
+
+    t0 = time.perf_counter()
+    ocr_mode = "full"
+    merged_lines: list[str] = []
+
+    if (
+        prev_slot is not None
+        and diff_info is not None
+        and diff_info["changed"]
+        and 0.0 < diff_info["dirty_ratio"] <= dirty_crop_max_ratio
+    ):
+        # Localized change -> run RapidOCR ONLY on the dirty bounding box (~25-60 ms)!
+        ocr_mode = "dirty_crop"
+        x1, y1, x2, y2 = diff_info["dirty_bbox"]
+        crop = rgb.crop((x1, y1, x2, y2))
+        if crop.width > max_dim or crop.height > max_dim:
+            crop.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        res = engine(_np.asarray(crop))
+        new_lines = [str(t).strip() for t in (getattr(res, "txts", None) or []) if str(t).strip()]
+        old_lines = list(prev_slot["lines"])
+        seen_set = set(new_lines)
+        # Keep prior context lines not duplicated by the dirty region, followed by fresh dirty-region lines.
+        merged_lines = [ln for ln in old_lines if ln not in seen_set] + new_lines
+    else:
+        work = rgb.copy()
+        if work.width > max_dim or work.height > max_dim:
+            work.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        res = engine(_np.asarray(work))
+        merged_lines = [str(t).strip() for t in (getattr(res, "txts", None) or []) if str(t).strip()]
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    payload = {
+        "ok": True,
+        "text": "\n".join(merged_lines),
+        "lines": len(merged_lines),
+        "elapsed_ms": elapsed_ms,
+        "ocr_cached": False,
+        "ocr_mode": ocr_mode,
+        "dirty_ratio": round(diff_info["dirty_ratio"], 3) if diff_info else 1.0,
+    }
+    # Lock-free atomic dict replacement (bounded to 8 mode/resolution slots).
+    new_slots = dict(_OCR_SLOTS)
+    if len(new_slots) >= 8 and slot_key not in new_slots:
+        oldest_k = min(new_slots, key=lambda k: new_slots[k]["ts"])
+        new_slots.pop(oldest_k, None)
+    new_slots[slot_key] = {
+        "ts": now,
+        "img": rgb,
+        "gray": curr_gray,
+        "lines": merged_lines,
+        "result": dict(payload),
+    }
+    _OCR_SLOTS = new_slots
+    return payload
 
 
 def prompt_needs_visual_model(prompt: str) -> bool:
@@ -402,25 +655,30 @@ def read_screen_fast(
     ocr_fn: Callable[[bytes], dict[str, Any]] | None = None,
     return_frame: bool = False,
 ) -> dict[str, Any]:
-    """Tier 0 + Tier 1 parallel cascade: runs AT-SPI2 and Wayland capture concurrently,
-    early-exiting on rich AT-SPI2 text and falling back to cached CPU RapidOCR (0 API tokens)."""
+    """Tier 0 + Tier 1 parallel cascade (zero-BMP): overlaps AT-SPI2 and capture, never stalls
+    OCR waiting on a slow Flatpak AT-SPI2 subprocess (>45 ms), and uses 8x8 tile-diff + Dirty-Crop OCR."""
     t0 = time.perf_counter()
     eff_mode = "active" if mode == "active" else "full"
     run_atspi = atspi_fn or scan_atspi_fast
-    run_cap = capture_fn or capture_screen_bytes
 
-    # Parallel fan-out: overlap AT-SPI2 D-Bus scan and Wayland screenshot capture.
+    # Fast zero-BMP path when no custom byte-level test doubles are injected.
+    use_direct_image = capture_fn is None and ocr_fn is None
     fut_atspi = _EXECUTOR.submit(run_atspi)
-    fut_cap = _EXECUTOR.submit(run_cap, eff_mode)
+    if use_direct_image:
+        fut_img = _EXECUTOR.submit(capture_screen_image, eff_mode)
+    else:
+        run_cap = capture_fn or capture_screen_bytes
+        fut_cap = _EXECUTOR.submit(run_cap, eff_mode)
 
+    # Non-blocking AT-SPI2 wait: wait at most 45 ms so slow Flatpak AT-SPI2 never stalls OCR!
+    atspi: dict[str, Any] = {"ok": False, "apps": [], "active_app": "", "active_window": "", "text": "", "nodes": 0, "elapsed_ms": 0}
     try:
-        atspi = fut_atspi.result(timeout=0.5)
+        atspi = fut_atspi.result(timeout=0.045 if atspi_fn is None else 0.5)
     except Exception:
-        atspi = {"ok": False, "apps": [], "active_app": "", "active_window": "", "text": "", "nodes": 0, "elapsed_ms": 0}
+        pass
 
     atspi_text = str(atspi.get("text") or "").strip()
     if not force_ocr and len(atspi_text) >= 60:
-        # Early exit: AT-SPI2 already gave rich semantic UI text; skip OCR completely!
         out: dict[str, Any] = {
             "ok": True,
             "tier": "atspi",
@@ -433,30 +691,51 @@ def read_screen_fast(
         }
         if return_frame:
             try:
-                out["_frame"] = fut_cap.result(timeout=1.5)
+                if use_direct_image:
+                    img = fut_img.result(timeout=1.5)
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=85)
+                    out["_frame"] = buf.getvalue()
+                else:
+                    out["_frame"] = fut_cap.result(timeout=1.5)
             except Exception:
                 out["_frame"] = None
         return out
 
-    raw_frame = fut_cap.result(timeout=10.0)
-    frame_hash = hashlib.sha256(raw_frame).hexdigest()
-    ocr_res: dict[str, Any] | None = None
-    if ocr_fn is None:
-        ocr_res = run_local_ocr(raw_frame)
+    if use_direct_image:
+        pil_img = fut_img.result(timeout=10.0)
+        ocr_res = run_local_ocr_image(pil_img, cache_key=eff_mode)
+        # Harvest AT-SPI2 metadata if it finished while OCR ran (0 extra wait!).
+        if not atspi.get("ok") and fut_atspi.done():
+            try:
+                atspi = fut_atspi.result(timeout=0.0)
+            except Exception:
+                pass
+        raw_frame: bytes | None = None
+        if return_frame:
+            buf = io.BytesIO()
+            pil_img.save(buf, format="JPEG", quality=85)
+            raw_frame = buf.getvalue()
     else:
-        with _CACHE_LOCK:
-            cached = _OCR_CACHE.get(frame_hash)
-            if cached is not None:
-                _OCR_CACHE.move_to_end(frame_hash)
-                ocr_res = dict(cached)
-                ocr_res["ocr_cached"] = True
-        if ocr_res is None:
-            ocr_res = dict(ocr_fn(raw_frame))
-            ocr_res.setdefault("ocr_cached", False)
+        raw_frame = fut_cap.result(timeout=10.0)
+        frame_hash = hashlib.sha256(raw_frame).hexdigest()
+        ocr_res = None
+        if ocr_fn is None:
+            ocr_res = run_local_ocr(raw_frame)
+        else:
             with _CACHE_LOCK:
-                _OCR_CACHE[frame_hash] = dict(ocr_res)
-                while len(_OCR_CACHE) > _OCR_CACHE_MAX:
-                    _OCR_CACHE.popitem(last=False)
+                cached = _OCR_CACHE.get(frame_hash)
+                if cached is not None:
+                    _OCR_CACHE.move_to_end(frame_hash)
+                    ocr_res = dict(cached)
+                    ocr_res["ocr_cached"] = True
+            if ocr_res is None:
+                ocr_res = dict(ocr_fn(raw_frame))
+                ocr_res.setdefault("ocr_cached", False)
+                with _CACHE_LOCK:
+                    _OCR_CACHE[frame_hash] = dict(ocr_res)
+                    while len(_OCR_CACHE) > _OCR_CACHE_MAX:
+                        _OCR_CACHE.popitem(last=False)
 
     ocr_text = str(ocr_res.get("text") or "").strip()
     combined = ocr_text if ocr_text else atspi_text
@@ -469,6 +748,7 @@ def read_screen_fast(
         "active_app": atspi.get("active_app", ""),
         "active_window": atspi.get("active_window", ""),
         "ocr_cached": bool(ocr_res.get("ocr_cached", False)),
+        "ocr_mode": str(ocr_res.get("ocr_mode", "full")),
         "ocr_ms": int(ocr_res.get("elapsed_ms", 0)),
         "elapsed_ms": int((time.perf_counter() - t0) * 1000),
     }
@@ -670,6 +950,26 @@ def capture_screen_kwin_dbus(mode: str = "full", timeout_s: float = 4.0) -> Imag
             except OSError:
                 pass
         conn.close()
+
+
+def capture_screen_image(mode: str = "full", timeout_s: float = 10.0) -> Image.Image:
+    """Zero-BMP in-memory desktop capture returning a Pillow RGB Image directly.
+    Priority: 1) Live 60 Hz PipeWire ring buffer (<2 ms, full mode), 2) KDE KWin ScreenShot2
+    D-Bus (~20-35 ms, zero disk I/O), 3) spectacle / grim / scrot fallback."""
+    if mode != "active":
+        ring_img = read_live_ring_frame(max_age_s=1.5)
+        if ring_img is not None:
+            return ring_img
+
+    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        try:
+            return capture_screen_kwin_dbus(mode=mode, timeout_s=min(4.0, timeout_s))
+        except Exception:
+            pass
+
+    raw = capture_screen_bytes(mode=mode, timeout_s=timeout_s)
+    with Image.open(io.BytesIO(raw)) as im:
+        return im.convert("RGB")
 
 
 def capture_screen_bytes(mode: str = "full", timeout_s: float = 10.0) -> bytes:

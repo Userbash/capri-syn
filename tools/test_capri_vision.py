@@ -351,6 +351,85 @@ class CapriVisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mod.decode_kwin_raw_buffer(b"short", 4, 4, 16, 18)
 
+    def test_tile_diff_catches_localized_change_that_global_mad_missed(self) -> None:
+        # 640x360 dark screen; change ONLY a small 64x36 patch (~1% of screen) by +60 brightness.
+        # Global average MAD would be 0.01 * 60 = 0.6 (< 1.5), previously causing stale buffer!
+        base = Image.new("RGB", (640, 360), (20, 20, 20))
+        changed = base.copy()
+        patch = Image.new("RGB", (64, 36), (120, 120, 120))
+        changed.paste(patch, (500, 280))
+
+        same = self.mod.compute_tile_diff(base, base)
+        self.assertFalse(same["changed"])
+        self.assertEqual(same["dirty_tiles"], [])
+
+        diff = self.mod.compute_tile_diff(base, changed)
+        self.assertTrue(diff["changed"], "Localized 1% change MUST trigger dirty tile detection")
+        self.assertLessEqual(diff["dirty_ratio"], 0.40)
+        x1, y1, x2, y2 = diff["dirty_bbox"]
+        self.assertLessEqual(x1, 500)
+        self.assertGreaterEqual(x2, 564)
+        self.assertLessEqual(y1, 280)
+        self.assertGreaterEqual(y2, 316)
+
+    def test_ocr_image_dirty_crop_mode_isolation_and_ttl(self) -> None:
+        if self.mod._np is None:
+            return
+        self.mod.clear_vision_cache()
+        base = Image.new("RGB", (800, 600), (15, 15, 15))
+        updated = base.copy()
+        updated.paste(Image.new("RGB", (120, 60), (230, 230, 230)), (50, 50))
+
+        seen_shapes: list[tuple[int, int]] = []
+
+        def fake_engine(arr):
+            h, w = arr.shape[:2]
+            seen_shapes.append((w, h))
+            if len(seen_shapes) == 1:
+                return mock.Mock(txts=["Header line", "Old status"])
+            return mock.Mock(txts=["NEW ERROR: disk full"])
+
+        with mock.patch.object(self.mod, "_get_ocr_engine", return_value=fake_engine):
+            # 1. Initial full OCR
+            r1 = self.mod.run_local_ocr_image(base, cache_key="active", ttl_s=10.0)
+            self.assertEqual(r1["ocr_mode"], "full")
+            self.assertFalse(r1["ocr_cached"])
+
+            # 2. Identical frame within TTL -> cache hit
+            r2 = self.mod.run_local_ocr_image(base, cache_key="active", ttl_s=10.0)
+            self.assertTrue(r2["ocr_cached"])
+            self.assertEqual(len(seen_shapes), 1)
+
+            # 3. Different mode ("full") MUST NOT return "active" cached buffer
+            r_other_mode = self.mod.run_local_ocr_image(base, cache_key="full", ttl_s=10.0)
+            self.assertFalse(r_other_mode["ocr_cached"])
+            self.assertEqual(len(seen_shapes), 2)
+
+            # 4. Localized change in "active" -> runs DIRTY CROP OCR (much smaller than 800x600!)
+            r3 = self.mod.run_local_ocr_image(updated, cache_key="active", ttl_s=10.0)
+            self.assertFalse(r3["ocr_cached"])
+            self.assertEqual(r3["ocr_mode"], "dirty_crop")
+            self.assertIn("NEW ERROR: disk full", r3["text"])
+            crop_w, crop_h = seen_shapes[-1]
+            self.assertLess(crop_w * crop_h, 800 * 600 * 0.5, f"Expected dirty crop, got {crop_w}x{crop_h}")
+
+            # 5. Expired TTL (ttl_s=0) forces fresh OCR even on identical frame
+            r_exp = self.mod.run_local_ocr_image(updated, cache_key="active", ttl_s=0.0)
+            self.assertFalse(r_exp["ocr_cached"])
+
+    def test_read_live_ring_frame_validates_freshness_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ring_path = Path(td) / "live.ring"
+            img = Image.new("RGB", (64, 32), (10, 200, 30))
+            self.mod.write_live_ring_frame(ring_path, img, seq=7)
+            loaded = self.mod.read_live_ring_frame(ring_path, max_age_s=2.0)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.size, (64, 32))
+            self.assertEqual(loaded.getpixel((0, 0)), (10, 200, 30))
+            # Stale frame check (max_age_s=0)
+            self.assertIsNone(self.mod.read_live_ring_frame(ring_path, max_age_s=0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

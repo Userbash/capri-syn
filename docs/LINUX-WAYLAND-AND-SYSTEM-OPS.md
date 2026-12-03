@@ -39,19 +39,22 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
 ## 4. Bilingual Russian/English Voice & Local LLM Bridge
 
 - **Local Neural Russian TTS + Clean English Code-Switching (`tools/capri-voice`):**
-  - Primary Russian voice: local **Silero v5 RU** (`xenia`, 48 kHz -> 24 kHz via `soxr`, ~100 ms warm latency on CPU, natural stress/accents, `num2words` number verbalization, robotic `clean_fx`/`glitch` bypassed by default) with automatic offline fallback to **Piper** (`ru_RU-irina-medium.onnx`).
-  - Mixed Russian/English utterances are split into language segments (`_split_ru_en_segments`): Russian is spoken by Silero v5 RU and untranslated English names/terms are spoken cleanly by **Kokoro EN** with RMS level matching and gentle crossfades — eliminating mangled transliteration.
+  - Primary Russian voice: local **Silero v5 RU** (`xenia`, 48 kHz -> 24 kHz via `soxr`, ~100 ms warm latency on CPU, natural stress/accents, `num2words` number verbalization, robotic `clean_fx`/`glitch` bypassed by default) with lazy-loaded offline fallback to **Piper** (`ru_RU-irina-medium.onnx`, loaded only on fallback or Piper-only mode to reduce startup latency and RSS).
+  - Mixed Russian/English utterances are split into language segments (`_split_ru_en_segments`): Russian is spoken by Silero v5 RU and untranslated English names/terms are spoken cleanly by **Kokoro EN** (with a 128-entry LRU segment cache for near-zero latency on repeated names like Discord/GitHub/Linux) with RMS level matching and gentle crossfades.
   - `CAPRI_VOICE_IGNORE_CALL_APPS` allows running voice apps (e.g., Discord on a separate EasyEffects source) alongside Capri without pausing wake-word or ducking call audio.
 - **KV-Cache-Friendly Local LLM Bridge (`tools/capri-basalt-bridge`):**
   - Enforces a 16 MiB request body cap (`Content-Length` and `Transfer-Encoding: chunked`) with `HTTP 413`/`400` responses.
-  - Compacts long voice sessions to a 16K-token budget trimmed in blocks down to 10K using a stable prefix anchor (`_TRIM_ANCHOR`) so Basalt reuses its KV cache across turns.
+  - Separates MCP `tools` schema token cost from conversation history budget (`MODEL_MAX_CONTEXT - ANSWER_HEADROOM` hard cap) and trims in blocks with a stable prefix anchor (`_TRIM_ANCHOR`) so large MCP tool catalogs do not crush recent dialogue history to a single turn while preserving KV-cache reuse.
+  - Caches per-message `tiktoken` counts by SHA-256 hash (`_TOKEN_CACHE`, bounded 4096 entries) to avoid re-tokenizing the entire history on every turn.
   - Supports `CAPRI_BASALT_FORCE_REASONING=none` for low-latency voice turns and fixes reactive `400 context overflow` single-retry budget trimming.
-- **Architecture Cleanup (`src/creds.rs`, `src/session.rs`):** Breaks the `session <-> creds` circular import by moving `Creds` into `src/creds.rs` with a non-breaking re-export in `src/session.rs`.
+- **Session Context Rollover & Architecture Cleanup (`src/creds.rs`, `src/session.rs`, `src/settings.rs`):**
+  - Breaks the `session <-> creds` circular import by moving `Creds` into `src/creds.rs` with a non-breaking re-export in `src/session.rs`.
+  - Adds opt-in `[session] rollover_local = true` (`default = false`) so large-context local models behind a trimming bridge can use Synaps `/context auto` rollover and avoid hitting Synaps's 2 MiB broker request body limit without affecting small local models.
 
 ## Verification Summary
 
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS (0 warnings)**
-- `cargo test --locked --workspace`: **830 passed, 0 failed, 3 ignored**
+- `cargo test --locked --workspace`: **830+ passed, 0 failed, 3 ignored**
 - `cargo build --release --locked`: **PASS**
-- Python test suites: **158/158 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 7/7, `test_capri_voice.py` 48/48, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
+- Python test suites: **162/162 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 9/9, `test_capri_voice.py` 50/50, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
 - Static AST security audit across all Python tools: **0 dangerous calls** (`shell=True`, `eval`, `exec`, `os.system`, `os.popen`)

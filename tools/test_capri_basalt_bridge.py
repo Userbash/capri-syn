@@ -289,6 +289,29 @@ class CapriBasaltBridgeTest(unittest.TestCase):
             bridge.CONTEXT_TRIM_TARGET = orig_target
             bridge._TRIM_ANCHOR = None
 
+    def test_trim_separates_tools_cost_so_history_survives_large_mcp_schemas(self) -> None:
+        bridge._TRIM_ANCHOR = None
+        # Simulate large MCP tools payload (~20K tokens) + 6 conversation turns (~600 tokens).
+        big_tools = [{"type": "function", "function": {"name": f"tool_{i}", "description": "desc " * 80}} for i in range(200)]
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(6):
+            msgs.append({"role": "user", "content": f"user turn {i} " + ("hello " * 15)})
+            msgs.append({"role": "assistant", "content": f"assistant reply {i} " + ("world " * 15)})
+        payload = {"tools": big_tools, "messages": msgs}
+        trimmed, dropped = bridge.trim_messages_for_context(payload)
+        # Conversation turns must NOT be crushed down to 1 turn just because tools > 16K!
+        conv_kept = [m for m in trimmed["messages"] if m.get("role") != "system"]
+        self.assertGreaterEqual(len(conv_kept), 6, f"expected multi-turn history preserved, got {len(conv_kept)} msgs (dropped={dropped})")
+
+    def test_estimate_tokens_caches_repeated_messages(self) -> None:
+        msg = {"role": "user", "content": "unique cache test payload " * 20}
+        bridge._TOKEN_CACHE.clear()
+        c1 = bridge._estimate_tokens(msg)
+        self.assertGreater(c1, 10)
+        self.assertGreater(len(bridge._TOKEN_CACHE), 0)
+        c2 = bridge._estimate_tokens(msg)
+        self.assertEqual(c1, c2)
+
 
 if __name__ == "__main__":
     unittest.main()

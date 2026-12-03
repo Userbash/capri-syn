@@ -996,6 +996,36 @@ class RussianNaturalTts(unittest.TestCase):
         m_en.assert_not_called()
         self.assertEqual(len(out), len(ru_pcm))
 
+    def test_en_segment_cache_avoids_repeated_kokoro_synthesis(self):
+        t = self._tts()
+        t._en_seg_cache = collections.OrderedDict()
+        fake_k = mock.MagicMock()
+        fake_k.get_voice_style.return_value = 'style'
+        fake_k.create.return_value = (CV.np.full(1200, 0.2, CV.np.float32), CV.TTS_RATE)
+        t.k = fake_k
+        a1 = t._synth_en_segment('Discord')
+        a2 = t._synth_en_segment('Discord')
+        self.assertEqual(fake_k.create.call_count, 1, 'second Discord lookup must hit RAM cache')
+        self.assertEqual(len(a1), len(a2))
+
+    def test_lazy_piper_loader_invoked_only_on_fallback(self):
+        t = self._tts()
+        t.piper_ru = None
+        fallback = CV.np.full(1600, 0.15, CV.np.float32)
+        def _fake_ensure():
+            t.piper_ru = object()
+            return t.piper_ru
+        with mock.patch.object(CV, 'RU_TTS_ENGINE', 'auto'), \
+                mock.patch.object(CV, 'RU_TTS_NATURAL', True), \
+                mock.patch.object(t, '_synth_silero_ru', side_effect=RuntimeError('boom')), \
+                mock.patch.object(t, '_ensure_piper_ru', side_effect=_fake_ensure) as m_ensure, \
+                mock.patch.object(t, '_synth_piper_ru', return_value=(fallback, CV.TTS_RATE)) as m_piper, \
+                redirect_stderr(io.StringIO()):
+            out = t('Тест ленивого резерва.')
+        m_ensure.assert_called_once()
+        m_piper.assert_called_once()
+        self.assertEqual(len(out), len(fallback))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

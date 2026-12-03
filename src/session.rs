@@ -58,6 +58,9 @@ pub struct Persona {
     /// (`/context auto`, session-only) when Synaps has it off there (`rollover_step`). False here
     /// by default (no persona: a session she rides); `[session]`'s own default is true.
     pub rollover: bool,
+    /// `[session] rollover_local`: opt-in to allow `/context auto` on `local/*` models when
+    /// Synaps reports a context window >= `ROLLOVER_MIN_WINDOW` (e.g. behind a trimming bridge).
+    pub rollover_local: bool,
 }
 
 /// The engine command for her session's automatic context rollover: `/context auto` (or `off`,
@@ -676,7 +679,9 @@ impl Link {
         let view = self.view.as_ref()?;
         let asked = self.persona_asked.get("model").filter(|_| self.persona_wait > 0);
         let model = asked.or_else(|| view.get("model")).and_then(|m| m.as_str()).unwrap_or_default();
-        if crate::provider::of(model).is_some_and(|p| p.kind == crate::provider::Kind::Local) {
+        if !self.opts.persona.rollover_local
+            && crate::provider::of(model).is_some_and(|p| p.kind == crate::provider::Kind::Local)
+        {
             return Some(format!("her brain is a local model ({model}): its window is too small for it"));
         }
         match view.get("context_window").and_then(|w| w.as_u64()) {
@@ -2274,7 +2279,7 @@ mod tests {
 
     /// The persona the persona tests set (no rollover: those tests are about the Sets).
     fn persona() -> Persona {
-        Persona { system: Some("You are Capri.".into()), model: Some("anthropic/claude-sonnet-4-6".into()), thinking: Some("medium".into()), rollover: false }
+        Persona { system: Some("You are Capri.".into()), model: Some("anthropic/claude-sonnet-4-6".into()), thinking: Some("medium".into()), rollover: false, rollover_local: false }
     }
 
     /// Her session (named `capri`) attached in `mode`; `owner`: who owns input (she is client 1).
@@ -2934,6 +2939,9 @@ mod tests {
         let t0 = Instant::now();
         let local = Persona { model: Some("local/qwen3:8b".into()), ..rolling() };
         assert!(attach_rolling(&local, |_| {}, t0).1.is_empty(), "a local model");
+        let local_opt_in = Persona { rollover_local: true, ..local.clone() };
+        assert!(matches!(attach_rolling(&local_opt_in, |_| {}, t0).1.as_slice(), [Act::Attach(_, AttachMode::Mirror)]), "local model with rollover_local=true and 200k view");
+        assert!(attach_rolling(&local_opt_in, |a| a.view["context_window"] = serde_json::json!(65_536), t0).1.is_empty(), "local model with rollover_local=true still respects ROLLOVER_MIN_WINDOW");
         let window = |w: u64| attach_rolling(&rolling(), |a| a.view["context_window"] = serde_json::json!(w), t0).1;
         assert!(window(32_768).is_empty(), "a 32k window");
         assert!(window(65_536).is_empty(), "64k");

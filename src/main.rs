@@ -798,6 +798,7 @@ pub(crate) fn session_persona(s: &settings::SessionSettings, voice: &settings::V
         model,
         thinking: s.thinking.clone(),
         rollover: s.rollover,
+        rollover_local: s.rollover_local,
     }
 }
 

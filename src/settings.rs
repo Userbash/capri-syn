@@ -416,14 +416,17 @@ pub struct SessionSettings {
     pub persona_file: Option<PathBuf>,
     /// Turn Synaps' automatic context rollover on for her session (`/context auto`, that session
     /// only) when Synaps has it off there, so an always-on chat never fills its context; for a
-    /// brain with room for it (not a local model, not under a 128k window:
-    /// `session::Link::rollover_step`). False: Synaps' own setting stands.
+    /// brain with room for it (not a local model unless `rollover_local` is true, and not under
+    /// a 128k window: `session::Link::rollover_step`). False: Synaps' own setting stands.
     pub rollover: bool,
+    /// Opt-in to allow `/context auto` for local models (`local/*`) when backed by a large-context
+    /// local server or context-trimming bridge so long sessions never hit Synaps' broker body limit.
+    pub rollover_local: bool,
 }
 
 impl Default for SessionSettings {
     fn default() -> Self {
-        SessionSettings { model: None, thinking: None, persona: true, persona_file: None, rollover: true }
+        SessionSettings { model: None, thinking: None, persona: true, persona_file: None, rollover: true, rollover_local: false }
     }
 }
 
@@ -494,6 +497,7 @@ struct SessionRaw {
     persona: Option<bool>,
     persona_file: Option<String>,
     rollover: Option<bool>,
+    rollover_local: Option<bool>,
 }
 
 /// `~/…` and `$HOME/…` in a path setting (Windows: his profile folder).
@@ -634,6 +638,9 @@ impl Settings {
             }
             if let Some(on) = r.rollover {
                 session.rollover = on;
+            }
+            if let Some(on) = r.rollover_local {
+                session.rollover_local = on;
             }
         }
         let mut voice = VoiceSettings::default();
@@ -1263,14 +1270,16 @@ mod tests {
     #[test]
     fn session_section() {
         let s = Settings::parse("").unwrap().session;
-        assert_eq!(s, SessionSettings { model: None, thinking: None, persona: true, persona_file: None, rollover: true });
-        let s = Settings::parse("[session]\nmodel = \"claude-sonnet-4-6\"\nthinking = \"Low\"\npersona = false\npersona_file = \"~/p.txt\"\nrollover = false").unwrap().session;
+        assert_eq!(s, SessionSettings { model: None, thinking: None, persona: true, persona_file: None, rollover: true, rollover_local: false });
+        let s = Settings::parse("[session]\nmodel = \"claude-sonnet-4-6\"\nthinking = \"Low\"\npersona = false\npersona_file = \"~/p.txt\"\nrollover = false\nrollover_local = true").unwrap().session;
         assert_eq!(s.model.as_deref(), Some("claude-sonnet-4-6"));
         assert_eq!(s.thinking.as_deref(), Some("low"));
         assert!(!s.persona);
         assert!(!s.rollover);
+        assert!(s.rollover_local);
         assert!(s.persona_file.unwrap().ends_with("p.txt"));
         assert!(Settings::parse("[session]\nrollover = \"auto\"").is_err(), "rollover is a bool");
+        assert!(Settings::parse("[session]\nrollover_local = \"yes\"").is_err(), "rollover_local is a bool");
         assert!(Settings::parse("[session]\nthinking = \"ultra\"").is_err());
         assert!(Settings::parse("[session]\nmodel = \"\"").is_err());
         assert!(Settings::parse("[session]\npersonna = true").is_err(), "unknown keys are errors");

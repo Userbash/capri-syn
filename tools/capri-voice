@@ -870,17 +870,9 @@ class Tts:
         self.flow = Flow.load(f'{MODELS}/{model}', self.k, so)
         self.rubberband = shutil.which('rubberband')
         self._styles = {}
+        self._en_seg_cache = collections.OrderedDict()
         self._shift_off = False      # logged once: no flow graph and no rubberband, so no @ shift
         self.piper_ru = None
-        ru_model = f'{MODELS}/ru_RU-irina-medium.onnx'
-        if os.path.exists(ru_model):
-            try:
-                t_ru = now_ms()
-                from piper.voice import PiperVoice
-                self.piper_ru = PiperVoice.load(ru_model)
-                log(f'tts piper-ru loaded in {now_ms() - t_ru:.0f} ms (ru_RU-irina-medium.onnx, CPU)')
-            except Exception as e:
-                log(f'tts piper-ru unavailable: {e}')
         self.silero_ru = None
         silero_model = f'{MODELS}/silero_ru.pt'
         if not TEST and RU_TTS_ENGINE in ('auto', 'silero') and os.path.exists(silero_model):
@@ -895,8 +887,25 @@ class Tts:
                 log(f'tts silero-ru loaded in {now_ms() - t_s:.0f} ms (silero_ru.pt, speaker={RU_TTS_VOICE}, CPU)')
             except Exception as e:
                 log(f'tts silero-ru unavailable: {e}')
+        if self.silero_ru is None or RU_TTS_ENGINE == 'piper':
+            self._ensure_piper_ru()
         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
             f'pitch {"rubberband" if self.rubberband else "in-model"})')
+
+    def _ensure_piper_ru(self):
+        """Lazily load offline Piper Russian voice only when needed (fallback or piper-only mode)."""
+        if self.piper_ru is not None:
+            return self.piper_ru
+        ru_model = f'{MODELS}/ru_RU-irina-medium.onnx'
+        if os.path.exists(ru_model):
+            try:
+                t_ru = now_ms()
+                from piper.voice import PiperVoice
+                self.piper_ru = PiperVoice.load(ru_model)
+                log(f'tts piper-ru loaded in {now_ms() - t_ru:.0f} ms (ru_RU-irina-medium.onnx, CPU)')
+            except Exception as e:
+                log(f'tts piper-ru unavailable: {e}')
+        return self.piper_ru
 
     _EN_SPAN_RE = re.compile(r'[A-Za-z][A-Za-z0-9._+-]*(?:\s+[A-Za-z][A-Za-z0-9._+-]*)*')
 
@@ -956,9 +965,14 @@ class Tts:
         return cleaned
 
     def _synth_en_segment(self, text):
-        """Speak an untranslated English name/term cleanly with Kokoro EN at natural speed."""
+        """Speak an untranslated English name/term cleanly with Kokoro EN (LRU-cached in RAM)."""
         if not getattr(self, 'k', None):
             return np.zeros(0, np.float32)
+        key = text.strip().lower()
+        cache = getattr(self, '_en_seg_cache', None)
+        if cache is not None and key in cache:
+            cache.move_to_end(key)
+            return cache[key].copy()
         st = self.k.get_voice_style('af_heart')
         a, sr = self.k.create(text, voice=st, speed=1.05, lang='en-us')
         a = np.asarray(a, dtype=np.float32)
@@ -973,6 +987,10 @@ class Tts:
         if len(nz):
             pad = int(0.025 * TTS_RATE)
             a = a[max(0, nz[0] - pad):min(len(a), nz[-1] + pad)]
+        if cache is not None and key:
+            cache[key] = a.copy()
+            while len(cache) > 128:
+                cache.popitem(last=False)
         return a
 
     @staticmethod
@@ -1093,8 +1111,11 @@ class Tts:
                         a, _ = self._synth_silero_ru(text)
                 except Exception as e:
                     log(f'tts silero-ru fallback to piper: {e}')
-            if a is None and getattr(self, 'piper_ru', None) is not None:
-                a, _ = self._synth_piper_ru(text, speed=1.0 if RU_TTS_NATURAL else speed)
+            if a is None:
+                if getattr(self, 'piper_ru', None) is None:
+                    self._ensure_piper_ru()
+                if getattr(self, 'piper_ru', None) is not None:
+                    a, _ = self._synth_piper_ru(text, speed=1.0 if RU_TTS_NATURAL else speed)
             if a is not None:
                 if not RU_TTS_NATURAL:
                     if v['clean'] and len(a):

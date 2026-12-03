@@ -14,6 +14,7 @@ Why this exists:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import http.server
 import json
@@ -28,8 +29,11 @@ from typing import Any
 DEFAULT_LISTEN_HOST = os.environ.get("CAPRI_BASALT_BRIDGE_HOST", "127.0.0.1")
 DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
 DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:8080")
-# Keep voice-session prompt compact (~16K max, trimmed in blocks down to ~10K) so Basalt's KV cache
-# stays warm across 15-20 turns instead of re-prefilling 48K tokens on every turn.
+# Keep voice-session conversation history compact (~16K max, trimmed in blocks down to ~10K)
+# ON TOP of tool schemas, capped at MODEL_MAX_CONTEXT - ANSWER_HEADROOM so Basalt's 64K window
+# never overflows and KV cache stays warm across 15-20 turns.
+MODEL_MAX_CONTEXT = int(os.environ.get("CAPRI_BASALT_MAX_CONTEXT", "65536"))
+ANSWER_HEADROOM = int(os.environ.get("CAPRI_BASALT_ANSWER_HEADROOM", "10000"))
 CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "16000"))
 CONTEXT_TRIM_TARGET = int(os.environ.get("CAPRI_BASALT_TRIM_TARGET", "10000"))
 # Override reasoning_effort for low-latency voice turns ("none" disables hidden thinking; "" preserves caller value).
@@ -50,6 +54,9 @@ _SLUG_CACHE_LOCK = threading.Lock()
 _SLUG_TO_RAW: dict[str, str] = {}
 _TRIM_ANCHOR_LOCK = threading.Lock()
 _TRIM_ANCHOR: str | None = None
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[str, int] = {}
+_TOKEN_CACHE_MAX = 4096
 
 
 def _group_anchor(group: list[dict[str, Any]]) -> str:
@@ -97,11 +104,22 @@ def rewrite_models_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _estimate_tokens(obj: Any) -> int:
-    """Count tokens using OpenAI's proven tiktoken (o200k_base) when available, else fallback."""
+    """Count tokens using OpenAI's proven tiktoken (o200k_base) with bounded SHA-256 caching."""
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    key = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
+    with _TOKEN_CACHE_LOCK:
+        cached = _TOKEN_CACHE.get(key)
+    if cached is not None:
+        return cached
     if _TIKTOKEN_ENC is not None:
-        return max(1, len(_TIKTOKEN_ENC.encode(raw, disallowed_special=())))
-    return max(1, int(len(raw) / 2.2))
+        count = max(1, len(_TIKTOKEN_ENC.encode(raw, disallowed_special=())))
+    else:
+        count = max(1, int(len(raw) / 2.2))
+    with _TOKEN_CACHE_LOCK:
+        if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
+            _TOKEN_CACHE.clear()
+        _TOKEN_CACHE[key] = count
+    return count
 
 
 def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -116,17 +134,26 @@ def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return groups
 
 
-def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int = CONTEXT_BUDGET_TOKENS) -> tuple[dict[str, Any], int]:
-    """Sliding-window trim of oldest conversation turns when prompt approaches Basalt's 64K ceiling.
-    Always preserves system messages and keeps assistant(tool_calls)+tool pairs intact.
-    Returns (possibly_updated_payload, dropped_message_count)."""
+def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None = None) -> tuple[dict[str, Any], int]:
+    """Sliding-window trim of oldest conversation turns when prompt approaches Basalt's ceiling.
+    Separates MCP tool-schema cost from conversation budget so large tool catalogs don't crush
+    recent dialogue down to 1 turn, while staying strictly under MODEL_MAX_CONTEXT - ANSWER_HEADROOM.
+    Always preserves system messages and keeps assistant(tool_calls)+tool pairs intact."""
     msgs = payload.get("messages")
     if not isinstance(msgs, list) or len(msgs) <= 2:
         return payload, 0
 
     tools_cost = _estimate_tokens(payload.get("tools", [])) if payload.get("tools") else 0
+    if budget_tokens is None:
+        hard_cap = max(CONTEXT_BUDGET_TOKENS, MODEL_MAX_CONTEXT - ANSWER_HEADROOM)
+        effective_budget = min(hard_cap, tools_cost + CONTEXT_BUDGET_TOKENS)
+        target_budget = min(effective_budget, tools_cost + CONTEXT_TRIM_TARGET)
+    else:
+        effective_budget = budget_tokens
+        target_budget = min(budget_tokens, CONTEXT_TRIM_TARGET) if budget_tokens >= CONTEXT_BUDGET_TOKENS else budget_tokens
+
     total_cost = tools_cost + _estimate_tokens(msgs)
-    if total_cost <= budget_tokens:
+    if total_cost <= effective_budget:
         return payload, 0
 
     sys_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
@@ -139,14 +166,14 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int = CONT
     group_costs = [_estimate_tokens(g) for g in groups]
 
     # KV-cache-friendly hysteresis: if we already trimmed earlier and keeping from the same
-    # anchor turn still fits under `budget_tokens`, keep that exact prefix so Basalt reuses KV cache.
+    # anchor turn still fits under `effective_budget`, keep that exact prefix so Basalt reuses KV cache.
     global _TRIM_ANCHOR
     with _TRIM_ANCHOR_LOCK:
         anchor = _TRIM_ANCHOR
     if anchor:
         for idx, g in enumerate(groups):
             if _group_anchor(g) == anchor:
-                if sys_cost + sum(group_costs[idx:]) <= budget_tokens:
+                if sys_cost + sum(group_costs[idx:]) <= effective_budget:
                     kept = groups[idx:]
                     new_conv = [m for grp in kept for m in grp]
                     dropped = len(conv_msgs) - len(new_conv)
@@ -158,7 +185,6 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int = CONT
                 break
 
     # Otherwise trim in a block down to target_budget (hysteresis headroom for subsequent turns).
-    target_budget = min(budget_tokens, CONTEXT_TRIM_TARGET) if budget_tokens >= CONTEXT_BUDGET_TOKENS else budget_tokens
     kept: list[list[dict[str, Any]]] = []
     used = sys_cost
     # Walk from newest to oldest, always keeping at least the latest turn.

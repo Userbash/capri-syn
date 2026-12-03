@@ -37,13 +37,22 @@ struct WlMon {
 }
 
 impl WlMon {
+    /// Logical monitor geometry (matching `HMon::monitor` in the upstream Hyprland backend).
     fn monitor(&self) -> Monitor {
-        Monitor { x: self.x, y: self.y, w: self.w, h: self.h, primary: self.primary }
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        Monitor {
+            x: self.x,
+            y: self.y,
+            w: (self.w as f32 / s).round() as i32,
+            h: (self.h as f32 / s).round() as i32,
+            primary: self.primary,
+        }
     }
 
     fn work_area(&self) -> Monitor {
-        let panel_px = (44.0 * self.scale).round() as i32;
-        Monitor { x: self.x, y: self.y, w: self.w, h: (self.h - panel_px).max(200), primary: self.primary }
+        let m = self.monitor();
+        // Reserve 44 logical px at the bottom for a standard KDE Plasma / Wayland panel.
+        Monitor { x: m.x, y: m.y, w: m.w, h: (m.h - 44).max(200), primary: m.primary }
     }
 }
 
@@ -235,15 +244,12 @@ impl WaylandDesktop {
         let best = ms
             .iter()
             .find(|m| {
-                let lx = m.x as f32 / m.scale;
-                let ly = m.y as f32 / m.scale;
-                let lw = m.w as f32 / m.scale;
-                let lh = m.h as f32 / m.scale;
-                cx >= lx && cx < lx + lw && cy >= ly && cy < ly + lh
+                let lm = m.monitor();
+                cx >= lm.x as f32 && cx < (lm.x + lm.w) as f32 && cy >= lm.y as f32 && cy < (lm.y + lm.h) as f32
             })
             .or_else(|| ms.iter().find(|m| m.primary))
             .or_else(|| ms.first());
-        best.map_or(((0, 0), 1.0), |m| ((m.x, m.y), m.scale))
+        best.map_or(((0, 0), 1.0), |m| ((m.x, m.y), 1.0))
     }
 
     fn alloc_id(&self) -> WinId {
@@ -267,7 +273,7 @@ impl Desktop for WaylandDesktop {
     }
 
     fn root_size(&self) -> (i32, i32) {
-        let ms = self.mons();
+        let ms: Vec<Monitor> = self.mons().iter().map(WlMon::monitor).collect();
         (ms.iter().map(|m| m.x + m.w).max().unwrap_or(1920), ms.iter().map(|m| m.y + m.h).max().unwrap_or(1080))
     }
 
@@ -571,7 +577,9 @@ mod tests {
         assert!((ms[0].scale - 1.25).abs() < 1e-4);
         assert!((ms[0].refresh_rate - 144.0).abs() < 1e-4);
         assert!(ms[0].primary);
-        assert!(ms[0].work_area().h < 1440);
+        let lm = ms[0].monitor();
+        assert_eq!((lm.w, lm.h), (2048, 1152));
+        assert_eq!(ms[0].work_area().h, 1108);
     }
 
     #[test]

@@ -47,6 +47,9 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
   - Separates MCP `tools` schema token cost from conversation history budget (`MODEL_MAX_CONTEXT - ANSWER_HEADROOM` hard cap) and trims in blocks with a stable prefix anchor (`_TRIM_ANCHOR`) so large MCP tool catalogs do not crush recent dialogue history to a single turn while preserving KV-cache reuse.
   - Caches per-message `tiktoken` counts by SHA-256 hash (`_TOKEN_CACHE`, bounded 4096 entries) to avoid re-tokenizing the entire history on every turn.
   - Supports `CAPRI_BASALT_FORCE_REASONING=none` for low-latency voice turns and fixes reactive `400 context overflow` single-retry budget trimming.
+- **Architecture & Wayland Window Tracking (`src/platform/wayland/kwin.rs`, `src/motion.rs`, `src/settings.rs`):**
+  - **KDE Plasma 6 KWin Wayland window-geometry bridge (`src/platform/wayland/kwin.rs`):** Registers a session D-Bus receiver (`org.synaps.CapriKwin.p<pid>`) and loads a minimal KWin 6 script (`0600` in `$XDG_RUNTIME_DIR`, cleanly unloaded on drop) that pushes `workspace.stackingOrder` window rects, active window, and fullscreen state into `WaylandDesktop` — enabling native window-edge perching (`sit_edge`), side clinging (`dock_left`/`dock_right`), ceiling hanging, and fullscreen auto-hide on KDE Plasma Wayland without XWayland.
+  - **Animation & Tactile Upgrades:** Stepped 12 fps secondary sway (`perch_sway_px`) while perched/hanging, normalized body-region click classification (`Head`, `Arms`, `Torso`, `Legs`), perched listening/speaking voice frames (`perch_voice_frame`), guaranteed rest-state lip-sync return (`shapes()`), on-demand PipeWire monitor BPM beat detection (`estimate_bpm` + `bpm-probe` -> `music-bpm`, 0% CPU when idle), `gallery` control command, `MonitorPolicy::Pointer`, `[brain] quiet_hours`, and optional synthesized `teleport_sound` cue.
 - **Session Context Rollover & Architecture Cleanup (`src/creds.rs`, `src/session.rs`, `src/settings.rs`):**
   - Breaks the `session <-> creds` circular import by moving `Creds` into `src/creds.rs` with a non-breaking re-export in `src/session.rs`.
   - Adds opt-in `[session] rollover_local = true` (`default = false`) so large-context local models behind a trimming bridge can use Synaps `/context auto` rollover and avoid hitting Synaps's 2 MiB broker request body limit without affecting small local models.
@@ -54,7 +57,7 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
 ## Verification Summary
 
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS (0 warnings)**
-- `cargo test --locked --workspace`: **830+ passed, 0 failed, 3 ignored**
+- `cargo test --locked --workspace`: **835+ passed, 0 failed, 3 ignored**
 - `cargo build --release --locked`: **PASS**
-- Python test suites: **162/162 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 9/9, `test_capri_voice.py` 50/50, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
+- Python test suites: **165/165 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 9/9, `test_capri_voice.py` 53/53, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
 - Static AST security audit across all Python tools: **0 dangerous calls** (`shell=True`, `eval`, `exec`, `os.system`, `os.popen`)

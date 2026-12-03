@@ -7,6 +7,8 @@
 //! - `wayland-client` (`wl_output`) for universal Wayland monitor discovery across desktops, with
 //!   KDE `kscreen-doctor -j` preferred when available for fractional scaling (`1.25`, `1.5`, etc.).
 
+mod kwin;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::process::Command;
@@ -221,6 +223,7 @@ pub struct WaylandDesktop {
     next_id: AtomicU32,
     pointer: Arc<Mutex<Option<(i32, i32)>>>,
     mons_cache: Mutex<Option<(Instant, Vec<WlMon>)>>,
+    kwin: Option<kwin::KwinTracker>,
 }
 
 impl WaylandDesktop {
@@ -293,31 +296,31 @@ impl Desktop for WaylandDesktop {
     }
 
     fn windows(&self) -> Vec<Win> {
-        Vec::new()
+        self.kwin.as_ref().map(kwin::KwinTracker::windows).unwrap_or_default()
     }
 
     fn active_window(&self) -> Option<WinId> {
-        None
+        self.kwin.as_ref().and_then(kwin::KwinTracker::active_window)
     }
 
     fn focused_window(&self) -> Option<WinId> {
-        None
+        self.active_window()
     }
 
-    fn toplevel_of(&self, _w: WinId) -> Option<WinId> {
-        None
+    fn toplevel_of(&self, w: WinId) -> Option<WinId> {
+        self.window_exists(w).then_some(w)
     }
 
-    fn toplevel_rect(&self, _w: WinId) -> Option<WinRect> {
-        None
+    fn toplevel_rect(&self, w: WinId) -> Option<WinRect> {
+        self.kwin.as_ref().and_then(|k| k.toplevel_rect(w))
     }
 
-    fn window_exists(&self, _w: WinId) -> bool {
-        false
+    fn window_exists(&self, w: WinId) -> bool {
+        self.kwin.as_ref().is_some_and(|k| k.window_exists(w))
     }
 
-    fn is_fullscreen(&self, _w: WinId) -> bool {
-        false
+    fn is_fullscreen(&self, w: WinId) -> bool {
+        self.kwin.as_ref().is_some_and(|k| k.is_fullscreen(w))
     }
 
     fn pointer(&self) -> Result<(i32, i32)> {
@@ -539,6 +542,7 @@ pub fn connect() -> Result<(Arc<WaylandDesktop>, WaylandStage)> {
         next_id: AtomicU32::new(1),
         pointer: Arc::new(Mutex::new(None)),
         mons_cache: Mutex::new(None),
+        kwin: Some(kwin::KwinTracker::start()),
     });
     let stage = WaylandStage {
         desk: desk.clone(),
@@ -593,6 +597,7 @@ mod tests {
             next_id: AtomicU32::new(1),
             pointer: Arc::new(Mutex::new(None)),
             mons_cache: Mutex::new(None),
+            kwin: None,
         };
         assert!(desk.pointer().is_err());
         let mut read = desk.pointer_reader().unwrap();

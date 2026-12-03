@@ -357,7 +357,7 @@ impl Avatar {
         }
     }
 
-    fn voice_send(&mut self, v: serde_json::Value) {
+    pub(super) fn voice_send(&mut self, v: serde_json::Value) {
         let Some(s) = &mut self.voice.link else { return };
         let mut line = v.to_string();
         line.push('\n');
@@ -1330,6 +1330,17 @@ impl Avatar {
                 }
                 self.voice_changed(cx);
             }
+            "music-bpm" => {
+                if let Some(bpm) = v.get("bpm").and_then(|x| x.as_f64()).map(|b| b as f32)
+                    && bpm.is_finite()
+                    && (60.0..=180.0).contains(&bpm)
+                    && let Some(m) = &mut self.music
+                    && m.bpm.is_none()
+                {
+                    m.bpm = Some(bpm);
+                    self.dance_decide(Instant::now());
+                }
+            }
             "stats" => {
                 // The sidecar wins: a toggled mic it says is closed is closed here too.
                 if self.voice.hf.is_some() && self.voice.mic.is_some() && v.get("mic_open").and_then(|x| x.as_bool()) == Some(false) {
@@ -1557,16 +1568,24 @@ impl Avatar {
     }
 
     /// The frame her layer shows for voice: leaning in while the mic is open, the mouth from
-    /// the audio while she speaks. Standing only.
+    /// the audio while she speaks. Works both standing and perched on a window top edge.
     pub(super) fn voice_layer(&self) -> Option<usize> {
-        if !self.standing() || self.posed() {
+        if self.posed() {
             return None;
         }
-        if self.voice.mic.is_some() || self.voice.asked.is_some() {
-            return self.pack.index.get("lean_in-attentive").copied();
+        let listening = self.voice.mic.is_some() || self.voice.asked.is_some();
+        if self.standing() {
+            if listening {
+                return self.pack.index.get("lean_in-attentive").copied();
+            }
+            let s = self.voice_shape(Instant::now())?;
+            return self.pack.index.get(voice::mouth_frame(s)).copied();
         }
-        let s = self.voice_shape(Instant::now())?;
-        self.pack.index.get(voice::mouth_frame(s)).copied()
+        if matches!(self.placement, super::Placement::Perch { sit: true, .. }) {
+            let s = if listening { 0 } else { self.voice_shape(Instant::now())? };
+            return self.pack.index.get(voice::perch_voice_frame(listening, s)).copied();
+        }
+        None
     }
 
     /// Lips: the mouth follows the track. True if the frame changed.

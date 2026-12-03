@@ -2223,6 +2223,9 @@ impl Avatar {
                         m.auto = true;
                         m.bpm = p.bpm;
                     }
+                    if p.bpm.is_none() && !p.video {
+                        self.voice_send(serde_json::json!({"op": "bpm-probe"}));
+                    }
                 }
             }
             self.dance_decide(now);
@@ -2523,12 +2526,21 @@ impl Avatar {
             let v = px as f32 * sf * k * k * (3.0 - 2.0 * k);
             ((v / 2.0).round() * 2.0) as i32
         });
+        let perch_sway = match self.placement {
+            Placement::Perch { sit: true, .. } if !self.asleep() => {
+                crate::motion::perch_sway_px(now.saturating_duration_since(self.bob_t0).as_millis() as u64, sf, crate::motion::SwayPose::SitEdge)
+            }
+            Placement::Pose { .. } if !self.asleep() => {
+                crate::motion::perch_sway_px(now.saturating_duration_since(self.bob_t0).as_millis() as u64, sf, crate::motion::SwayPose::HangOrCling)
+            }
+            _ => 0,
+        };
         (
             e.bob_px.unwrap_or(life.bob_px),
             e.bob_period_ms.unwrap_or(life.bob_period_ms),
             e.sway_px.unwrap_or(life.sway_px),
             px(e.droop_px) + nod,
-            px(e.lean_px) + lean,
+            px(e.lean_px) + lean + perch_sway,
         )
     }
 
@@ -4315,6 +4327,18 @@ impl Avatar {
                 self.set_mood(m, now);
                 "ok".into()
             }
+            Command::Gallery => {
+                let mut clips: Vec<&str> = self.pack.catalog.clips.iter().map(|c| c.id.as_str()).collect();
+                clips.sort_unstable();
+                let moods: Vec<&str> = crate::anim::Mood::ALL.iter().map(|m| m.key()).collect();
+                serde_json::json!({
+                    "moods": moods,
+                    "clips": clips,
+                    "poses": self.pack.poses.len(),
+                    "frames": self.pack.index.len(),
+                })
+                .to_string()
+            }
             Command::Clip(id) => {
                 let steps = [crate::pack::Step::Clip(id.clone())];
                 let seq = self.flat(&steps);
@@ -5723,6 +5747,9 @@ impl Avatar {
             self.anim.play(seq, now);
         }
         self.teleport = Some(Teleport { seed, leg: Leg::Vanish, to, place, bolt: None, moved: false, no_bolt: false, quiet: false, leave_until });
+        if self.brain.as_ref().is_some_and(|h| h.settings.brain.teleport_sound) {
+            self.voice_send(serde_json::json!({"op": "sfx", "name": "teleport"}));
+        }
     }
 
     /// The drawn leave for the art on screen: lachy's perch → `perchLeave`; a lachy stand →
@@ -6312,14 +6339,35 @@ impl Avatar {
         point(px((self.layout.avatar_x + w / 2) as f32 / sf), px((self.layout.avatar_y + y) as f32 / sf))
     }
 
-    /// A click on her (real or `tap`): the reaction clip, hearts on a headpat, the squash.
+    /// A click on her (real or `tap`): the reaction clip, hearts on a headpat, body-region
+    /// awareness (`Head`, `Arms`, `Torso`, `Legs`), and the squash.
     fn click_reaction(&mut self, head: bool, at: Point<Pixels>, now: Instant) {
         self.burst_start(at, now);
+        let region = self.frame_or_default(self.anim.frame()).map_or(
+            if head { crate::motion::BodyRegion::Head } else { crate::motion::BodyRegion::Torso },
+            |f| {
+                let sf = self.layout.sf;
+                let w = (f.mask.w as f32).max(1.0);
+                let h = (f.mask.h as f32).max(1.0);
+                let rx = (f32::from(at.x) * sf - self.layout.avatar_x as f32) / w;
+                let ry = (f32::from(at.y) * sf - self.layout.avatar_y as f32) / h;
+                if head {
+                    crate::motion::BodyRegion::Head
+                } else {
+                    crate::motion::classify_body_region(rx, ry, f.head_line as f32 / h)
+                }
+            },
+        );
+        let streak_step = if region == crate::motion::BodyRegion::Torso { 2 } else { 1 };
         self.streak = if now.duration_since(self.streak.1) < Duration::from_millis(self.pack.behaviour.click.streak_ms) {
-            (self.streak.0 + 1, now)
+            (self.streak.0 + streak_step, now)
         } else {
             (1, now)
         };
+        if region == crate::motion::BodyRegion::Legs && self.standing() && !self.asleep() {
+            // Ticklish/curious leg tap triggers a playful micro-hop squash.
+            self.squash = Some(now);
+        }
         let click = self.pack.behaviour.click.clone();
         let perch_click = self.perch_spec().filter(|_| self.sitting()).map(|p| if head && !p.headpat.is_empty() { p.headpat.clone() } else { p.click.clone() });
         // On a strip variant: one of its own blinks (the pack's reactions are another drawing).

@@ -285,6 +285,18 @@ pub fn mouth_frame(shape: u8) -> &'static str {
     }
 }
 
+/// Speaking/listening frame when perched on a window top edge (`sit_edge-*` frames in pack).
+pub fn perch_voice_frame(listening: bool, shape: u8) -> &'static str {
+    if listening {
+        return "sit_edge-attentive";
+    }
+    match shape {
+        0 => "sit_edge-neutral",
+        1 => "sit_edge-attentive",
+        _ => "sit_edge-smirk",
+    }
+}
+
 /// A reply, sentence by sentence, as it streams.
 #[derive(Debug, Default)]
 pub struct Speech {
@@ -729,6 +741,10 @@ mod tests {
         assert!(HINT.len() < 120, "the echo is cut at 200 chars: the hint must leave room for his words");
         assert_eq!(mouth_frame(0), "neutral");
         assert_eq!(mouth_frame(9), "idle-mouth_wide");
+        assert_eq!(perch_voice_frame(true, 0), "sit_edge-attentive");
+        assert_eq!(perch_voice_frame(false, 0), "sit_edge-neutral");
+        assert_eq!(perch_voice_frame(false, 1), "sit_edge-attentive");
+        assert_eq!(perch_voice_frame(false, 3), "sit_edge-smirk");
     }
 
     #[test]

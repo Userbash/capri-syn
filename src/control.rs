@@ -23,6 +23,8 @@ pub enum ReaderOp {
 pub enum Command {
     Mood(Mood),
     Clip(String),
+    /// List all available moods, clips, and poses in the loaded pack (Animation Gallery).
+    Gallery,
     Say(String),
     /// Put the avatar's ground point (feet) at root pixel (x, y): a teleport, or an
     /// instant move with `now`.
@@ -346,6 +348,7 @@ impl Command {
                 format!("unknown mood `{rest}` (one of: {})", all.join(", "))
             })?),
             "clip" if !rest.is_empty() => Command::Clip(rest.to_owned()),
+            "gallery" if rest.is_empty() => Command::Gallery,
             // `\n` in the line stands for a newline (the protocol is one command per line).
             "say" if !rest.is_empty() => Command::Say(rest.replace("\\n", "\n")),
             "pos" => {
@@ -628,5 +631,7 @@ mod tests {
         assert!(matches!(Command::parse("talk handsfree on").unwrap(), Command::TalkHandsfree(true)));
         assert!(matches!(Command::parse("talk handsfree off").unwrap(), Command::TalkHandsfree(false)));
         assert!(Command::parse("talk handsfree").is_err());
+        assert!(matches!(Command::parse("gallery").unwrap(), Command::Gallery));
+        assert!(Command::parse("gallery extra").is_err());
     }
 }

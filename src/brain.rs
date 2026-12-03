@@ -1055,6 +1055,11 @@ impl Brain {
         })
     }
 
+    /// Local hour of day (0..=23) when the brain's wall-clock offset is known.
+    pub fn local_hour(&self, now: f64) -> Option<u8> {
+        self.local_at(now).map(|l| (crate::life::hour(l).floor() as u8) % 24)
+    }
+
     /// Asleep in the brain's own sense (the away nap, a doze, the lock): the session shows it
     /// (Sleepy, BRIEF-alive Q1).
     pub fn napping(&self) -> bool {

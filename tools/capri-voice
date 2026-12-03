@@ -1656,7 +1656,60 @@ def shapes(a):
                 lvl = k + 1
         cur = lvl
         out.append(lvl)
+    if out and out[-1] != 0:
+        out.append(0)  # guarantee mouth returns to rest at end of audio
     return out
+
+
+def estimate_bpm(pcm, sr=16000, min_bpm=60.0, max_bpm=180.0):
+    """Lightweight numpy onset-envelope autocorrelation BPM estimator (0 external ML deps).
+    Returns BPM in [min_bpm, max_bpm] when a clear periodic beat is present, else None."""
+    x = np.asarray(pcm, dtype=np.float32)
+    if x.size < sr * 2:
+        return None
+    rms_all = float(np.sqrt(np.mean(x * x)))
+    if rms_all < 0.01:
+        return None
+    hop = max(1, sr // 100)  # 10 ms energy frames (100 Hz envelope)
+    n_frames = x.size // hop
+    if n_frames < 150:
+        return None
+    frames = x[:n_frames * hop].reshape(n_frames, hop)
+    env = np.sqrt(np.mean(frames * frames, axis=1))
+    # Half-wave rectified first difference = onset strength
+    onset = np.maximum(0.0, np.diff(env))
+    if float(np.max(onset)) < 1e-4:
+        return None
+    onset = onset - float(np.mean(onset))
+    norm = float(np.dot(onset, onset))
+    if norm <= 1e-8:
+        return None
+    env_rate = float(sr) / float(hop)
+    lag_min = max(1, int(round(env_rate * 60.0 / max_bpm)))
+    lag_max = min(onset.size // 2, int(round(env_rate * 60.0 / min_bpm)))
+    if lag_max <= lag_min:
+        return None
+    ac = np.correlate(onset, onset, mode='full')[onset.size - 1:]
+    window = ac[lag_min:lag_max + 1]
+    best_idx = int(np.argmax(window))
+    confidence = float(window[best_idx]) / norm
+    if confidence < 0.12:
+        return None
+    best_lag = lag_min + best_idx
+    bpm = round(60.0 * env_rate / float(best_lag), 1)
+    return bpm if min_bpm <= bpm <= max_bpm else None
+
+
+def synthesize_teleport_sfx(sr=24000):
+    """Synthesize a crisp 90 ms subtle cyberpunk glitch-zap cue (pure numpy, 0 external files)."""
+    n = int(sr * 0.09)
+    t = np.arange(n, dtype=np.float32) / float(sr)
+    # Downward chirp 1400 Hz -> 320 Hz with soft envelope and slight bit-crushed shimmer
+    freq = 1400.0 * np.exp(-t * 16.0) + 260.0
+    phase = np.cumsum(2.0 * np.pi * freq / float(sr))
+    env = np.sin(np.pi * (t / 0.09)) ** 1.5
+    sig = 0.14 * env * np.sin(phase)
+    return np.clip(sig, -1.0, 1.0).astype(np.float32)
 
 
 # ---- media ----------------------------------------------------------------------------------
@@ -3328,6 +3381,48 @@ class Voice:
             else:
                 self.release_timer = None
                 self.media.release()
+        elif op == 'sfx':
+            if not WIN and msg.get('name') == 'teleport':
+                def _play_sfx():
+                    try:
+                        pcm = (synthesize_teleport_sfx(TTS_RATE) * 32767.0).astype(np.int16).tobytes()
+                        p = subprocess.Popen(
+                            ['paplay', '--raw', f'--rate={TTS_RATE}', '--channels=1', '--format=s16le', '--client-name=capri-sfx'],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        p.communicate(input=pcm, timeout=1.5)
+                    except Exception:
+                        pass
+                threading.Thread(target=_play_sfx, name='teleport-sfx', daemon=True).start()
+        elif op == 'bpm-probe':
+            if not WIN and not getattr(self, '_bpm_probing', False):
+                self._bpm_probing = True
+                def _probe_bpm():
+                    try:
+                        sr = 16000
+                        nbytes = sr * 2 * 3  # 3 seconds mono s16le
+                        p = subprocess.Popen(
+                            ['parec', '--device=@DEFAULT_MONITOR@', f'--rate={sr}', '--channels=1', '--format=s16le', '--latency-msec=40'],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        )
+                        try:
+                            raw = p.stdout.read(nbytes) if p.stdout else b''
+                        finally:
+                            p.terminate()
+                            try:
+                                p.wait(timeout=1.0)
+                            except subprocess.TimeoutExpired:
+                                p.kill()
+                        if len(raw) >= sr * 2 * 2:
+                            pcm = np.frombuffer(raw[:len(raw) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
+                            bpm = estimate_bpm(pcm, sr=sr)
+                            if bpm is not None:
+                                self.emit(ev='music-bpm', bpm=float(bpm))
+                    except Exception:
+                        pass
+                    finally:
+                        self._bpm_probing = False
+                threading.Thread(target=_probe_bpm, name='bpm-probe', daemon=True).start()
         elif op == 'stats':
             w = self.wake_n
             self.emit(ev='stats', mic_open=self.rec is not None, mic_mode=self.cur.get('mode') if self.rec is not None else None,

@@ -50,6 +50,53 @@ impl Lean {
     }
 }
 
+/// Secondary sway profile for perched/hanging poses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwayPose {
+    SitEdge,
+    HangOrCling,
+}
+
+/// Stepped 12 fps ("on twos") gentle secondary sway for perched/hanging poses so Capri
+/// subtly dangles her legs / shifts weight while sitting on a window top, clinging to a side,
+/// or hanging from a bottom edge. Returns a quantized device-pixel offset.
+pub fn perch_sway_px(elapsed_ms: u64, sf: f32, pose: SwayPose) -> i32 {
+    let (amp, phase) = match pose {
+        SwayPose::SitEdge => (2.5_f32, 0.3_f32),
+        SwayPose::HangOrCling => (2.1_f32, 0.9_f32),
+    };
+    let step = (elapsed_ms * 12 / 1000) % 48;
+    let angle = (step as f32 * std::f32::consts::TAU / 48.0) + phase;
+    let v = angle.sin() * amp * sf.max(0.5);
+    ((v / 2.0).round() * 2.0) as i32
+}
+
+/// Normalized body click zone for tactile click reactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyRegion {
+    Head,
+    Arms,
+    Torso,
+    Legs,
+}
+
+/// Classify a click at normalized sprite coordinates `rel_x, rel_y` in `0.0..=1.0`,
+/// given the sprite's normalized `head_ratio` (`head_line / height`).
+pub fn classify_body_region(rel_x: f32, rel_y: f32, head_ratio: f32) -> BodyRegion {
+    let x = rel_x.clamp(0.0, 1.0);
+    let y = rel_y.clamp(0.0, 1.0);
+    let hr = head_ratio.clamp(0.15, 0.55);
+    if y <= hr {
+        BodyRegion::Head
+    } else if y >= 0.72 {
+        BodyRegion::Legs
+    } else if x <= 0.28 || x >= 0.72 {
+        BodyRegion::Arms
+    } else {
+        BodyRegion::Torso
+    }
+}
+
 /// A walk along a line (the floor, a window top): device px, constant pace, eased over its
 /// first and last `EASE_S`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -560,5 +607,26 @@ mod tests {
         let body = [(0, 0, 10, 100)];
         let clipped = clip_to(&[(5, 5, 20, 2), (40, 5, 4, 4)], &body, (8, 0));
         assert_eq!(clipped, vec![(8, 5, 10, 2)]);
+    }
+
+    #[test]
+    fn perch_sway_is_stepped_bounded_and_oscillates() {
+        for pose in [SwayPose::SitEdge, SwayPose::HangOrCling] {
+            let samples: Vec<i32> = (0..48).map(|s| perch_sway_px(s * 84, 1.0, pose)).collect();
+            assert!(samples.iter().any(|&v| v > 0), "{pose:?} should sway positive");
+            assert!(samples.iter().any(|&v| v < 0), "{pose:?} should sway negative");
+            assert!(samples.iter().all(|&v| v % 2 == 0 && v.abs() <= 4), "{pose:?} quantized and bounded: {samples:?}");
+        }
+        // Within one 12 fps step (<83 ms), sway stays steady ("on twos").
+        assert_eq!(perch_sway_px(10, 1.0, SwayPose::SitEdge), perch_sway_px(70, 1.0, SwayPose::SitEdge));
+    }
+
+    #[test]
+    fn body_region_classification_covers_head_arms_torso_and_legs() {
+        assert_eq!(classify_body_region(0.5, 0.15, 0.32), BodyRegion::Head);
+        assert_eq!(classify_body_region(0.15, 0.50, 0.32), BodyRegion::Arms);
+        assert_eq!(classify_body_region(0.85, 0.50, 0.32), BodyRegion::Arms);
+        assert_eq!(classify_body_region(0.50, 0.50, 0.32), BodyRegion::Torso);
+        assert_eq!(classify_body_region(0.50, 0.85, 0.32), BodyRegion::Legs);
     }
 }

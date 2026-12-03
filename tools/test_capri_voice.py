@@ -1026,6 +1026,38 @@ class RussianNaturalTts(unittest.TestCase):
         m_piper.assert_called_once()
         self.assertEqual(len(out), len(fallback))
 
+    def test_shapes_tracks_rms_levels_and_returns_to_rest(self):
+        silent = CV.np.zeros(CV.TTS_RATE // 4, dtype=CV.np.float32)
+        self.assertTrue(all(s == 0 for s in CV.shapes(silent)))
+        t = CV.np.arange(CV.TTS_RATE // 2, dtype=CV.np.float32) / CV.TTS_RATE
+        loud = (0.8 * CV.np.sin(2.0 * CV.np.pi * 220.0 * t)).astype(CV.np.float32)
+        tr = CV.shapes(loud)
+        self.assertGreaterEqual(max(tr), 2)
+        self.assertEqual(tr[-1], 0)
+
+    def test_estimate_bpm_detects_periodic_beats_and_ignores_silence(self):
+        sr = 16000
+        self.assertIsNone(CV.estimate_bpm(CV.np.zeros(sr * 3, dtype=CV.np.float32), sr=sr))
+        # Synthesize a 120 BPM kick-pulse track (0.5 s period over 4 seconds)
+        pcm = CV.np.zeros(sr * 4, dtype=CV.np.float32)
+        pulse_len = int(sr * 0.04)
+        t = CV.np.arange(pulse_len, dtype=CV.np.float32) / sr
+        kick = 0.8 * CV.np.sin(2.0 * CV.np.pi * 100.0 * t) * CV.np.exp(-t * 40.0)
+        for beat in range(8):
+            pos = int(beat * 0.5 * sr)
+            pcm[pos:pos + pulse_len] = kick
+        bpm = CV.estimate_bpm(pcm, sr=sr)
+        self.assertIsNotNone(bpm)
+        self.assertGreaterEqual(bpm, 115.0)
+        self.assertLessEqual(bpm, 125.0)
+
+    def test_synthesize_teleport_sfx_is_bounded_and_finite(self):
+        sfx = CV.synthesize_teleport_sfx(24000)
+        self.assertEqual(len(sfx), int(24000 * 0.09))
+        self.assertFalse(CV.np.isnan(sfx).any())
+        self.assertGreater(float(CV.np.max(CV.np.abs(sfx))), 0.05)
+        self.assertLessEqual(float(CV.np.max(CV.np.abs(sfx))), 0.3)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

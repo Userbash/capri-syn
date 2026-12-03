@@ -67,8 +67,24 @@ pub enum Fullscreen {
 pub enum MonitorPolicy {
     /// The one he is working on (the focused window's, else the cursor's).
     Follow,
+    /// Strictly the monitor currently holding the pointer.
+    Pointer,
     /// Any monitor (she wanders).
     Any,
+}
+
+/// Returns true if local `hour` (0..=23) falls inside `[start, end)` quiet hours,
+/// handling overnight wrap-around (e.g. `(23, 7)`).
+pub fn is_quiet_hour(hour: u8, range: Option<(u8, u8)>) -> bool {
+    let Some((start, end)) = range else { return false };
+    if start == end {
+        return false;
+    }
+    if start < end {
+        hour >= start && hour < end
+    } else {
+        hour >= start || hour < end
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +100,10 @@ pub struct BrainSettings {
     pub fullscreen: Fullscreen,
     pub attention: Attention,
     pub monitor: MonitorPolicy,
+    /// Optional quiet hours `[start_hour, end_hour]` (0..=23) pausing passive initiative.
+    pub quiet_hours: Option<(u8, u8)>,
+    /// Optional subtle glitch audio cue when teleporting (via `capri-voice`).
+    pub teleport_sound: bool,
 }
 
 impl Default for BrainSettings {
@@ -111,6 +131,8 @@ impl Default for BrainSettings {
             fullscreen: Fullscreen::Hide,
             attention: Attention::Mix,
             monitor: MonitorPolicy::Follow,
+            quiet_hours: None,
+            teleport_sound: false,
         }
     }
 }
@@ -529,6 +551,8 @@ struct BrainRaw {
     fullscreen: Option<String>,
     attention: Option<String>,
     monitor: Option<String>,
+    quiet_hours: Option<[i64; 2]>,
+    teleport_sound: Option<bool>,
 }
 
 fn weight(v: &toml::Value) -> Option<f64> {
@@ -814,9 +838,17 @@ impl Settings {
         if let Some(m) = r.monitor {
             b.monitor = match m.as_str() {
                 "follow" => MonitorPolicy::Follow,
+                "pointer" => MonitorPolicy::Pointer,
                 "any" => MonitorPolicy::Any,
-                _ => anyhow::bail!("brain.monitor must be \"follow\" or \"any\""),
+                _ => anyhow::bail!("brain.monitor must be \"follow\", \"pointer\" or \"any\""),
             };
+        }
+        if let Some([s, e]) = r.quiet_hours {
+            anyhow::ensure!((0..=23).contains(&s) && (0..=23).contains(&e), "brain.quiet_hours must be [0..23, 0..23]");
+            b.quiet_hours = Some((s as u8, e as u8));
+        }
+        if let Some(ts) = r.teleport_sound {
+            b.teleport_sound = ts;
         }
         if let Some(f) = r.fullscreen {
             b.fullscreen = match f.as_str() {
@@ -1255,6 +1287,17 @@ mod tests {
         let s = Settings::parse("[music]\ndetect = false\nignore = [\"Teams\", \" \"]\n").unwrap().music;
         assert!(!s.detect && s.ignore == ["teams"]);
         assert_eq!(Settings::parse("[brain]\nmonitor = \"any\"\n").unwrap().brain.monitor, MonitorPolicy::Any);
+        assert_eq!(Settings::parse("[brain]\nmonitor = \"pointer\"\n").unwrap().brain.monitor, MonitorPolicy::Pointer);
+        let q = Settings::parse("[brain]\nquiet_hours = [23, 7]\nteleport_sound = true\n").unwrap().brain;
+        assert_eq!(q.quiet_hours, Some((23, 7)));
+        assert!(q.teleport_sound);
+        assert!(is_quiet_hour(23, q.quiet_hours));
+        assert!(is_quiet_hour(3, q.quiet_hours));
+        assert!(!is_quiet_hour(7, q.quiet_hours));
+        assert!(!is_quiet_hour(14, q.quiet_hours));
+        assert!(is_quiet_hour(10, Some((9, 17))));
+        assert!(!is_quiet_hour(18, Some((9, 17))));
+        assert!(Settings::parse("[brain]\nquiet_hours = [25, 7]\n").is_err());
         assert_eq!(d.arrivals.iter().find(|a| a.0 == Arrival::Glitch).unwrap().1, 1.0, "glitch: 1 by default since r6");
     }
 

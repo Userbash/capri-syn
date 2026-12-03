@@ -1136,9 +1136,16 @@ impl Avatar {
         // monitor = "follow": roams, perches and teleports prefer the cursor's monitor
         // (places::CURSOR_MONITOR_P); leaving his window stays on his monitor; small hops are
         // local; visits go to his window anyway.
-        let follow = h.settings.brain.monitor == crate::settings::MonitorPolicy::Follow;
+        let pol = h.settings.brain.monitor;
+        let follow = pol == crate::settings::MonitorPolicy::Follow;
         let cursor_area = areas.iter().position(|a| a.contains(cursor.0, cursor.1)).or_else(|| monitors.iter().position(|m| m.contains(cursor.0, cursor.1)));
-        let only = if follow && *goal == Goal::Leave { places::follow_area(&monitors, focused, cursor) } else { None };
+        let only = if pol == crate::settings::MonitorPolicy::Pointer {
+            cursor_area
+        } else if follow && *goal == Goal::Leave {
+            places::follow_area(&monitors, focused, cursor)
+        } else {
+            None
+        };
         let prefer = if follow && matches!(goal, Goal::Passive { .. } | Goal::Explore | Goal::Rescue) { cursor_area } else { None };
         Some(WorldBuf { stack, eligible, areas, monitors, fullscreen, focused, cursor, her, senses_fs, hud_h, only, prefer })
     }
@@ -1212,6 +1219,16 @@ impl Avatar {
             }
             self.brain_feed(BrainEvent::MoveFailed { busy: true, why: plan.why }, now);
             self.move_failed_fallback(&plan, now);
+            return;
+        }
+        if matches!(plan.goal, Goal::Passive { .. } | Goal::Active { why: Why::Attention, .. } | Goal::Explore)
+            && self.brain.as_ref().is_some_and(|h| {
+                h.brain
+                    .local_hour(h.bnow(now))
+                    .is_some_and(|hr| crate::settings::is_quiet_hour(hr, h.settings.brain.quiet_hours))
+            })
+        {
+            self.brain_feed(BrainEvent::MoveFailed { busy: true, why: plan.why }, now);
             return;
         }
         let Some(wb) = self.world_buf(&plan.goal) else { return };

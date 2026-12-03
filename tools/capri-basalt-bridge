@@ -32,6 +32,8 @@ DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:808
 # stays warm across 15-20 turns instead of re-prefilling 48K tokens on every turn.
 CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "16000"))
 CONTEXT_TRIM_TARGET = int(os.environ.get("CAPRI_BASALT_TRIM_TARGET", "10000"))
+# Override reasoning_effort for low-latency voice turns ("none" disables hidden thinking; "" preserves caller value).
+FORCE_REASONING_EFFORT = os.environ.get("CAPRI_BASALT_FORCE_REASONING", "none").strip()
 # Cap incoming HTTP request bodies at 16 MiB to protect host RAM from runaway local clients.
 MAX_BODY_BYTES = int(os.environ.get("CAPRI_BASALT_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 
@@ -351,6 +353,8 @@ def make_handler(upstream: str, max_body_bytes: int = MAX_BODY_BYTES):
                     if isinstance(parsed, dict):
                         if isinstance(parsed.get("model"), str):
                             parsed["model"] = resolve_raw_model(parsed["model"], upstream)
+                        if FORCE_REASONING_EFFORT and self.path.startswith("/v1/chat/completions"):
+                            parsed["reasoning_effort"] = FORCE_REASONING_EFFORT
                         parsed, dropped = trim_messages_for_context(parsed)
                         if dropped:
                             self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)

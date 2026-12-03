@@ -13,6 +13,10 @@ Usage:
   capri-pc services [failed|status <unit>|restart <unit> [--apply]]
   capri-pc elevate <cmd> [args...] [--apply]    Run an allowlisted admin command via KDE Polkit GUI (never asks password in chat)
   capri-pc fix [list|<recipe> [--apply]]        Safe, reversible Linux fixes (dry-run by default)
+  capri-pc script check <path>                  Syntax + static security audit for Bash/Python scripts before execution
+  capri-pc top [cpu|mem] [--limit N]            Top processes by CPU or memory usage
+  capri-pc net [status|ports|dns]               Network interfaces, routes, listening ports, and DNS check
+  capri-pc containers                           List local Podman/Docker containers
   capri-pc files [find <dir> <glob>|large <dir> [--limit N]|backup <path>]
   capri-pc volume [get|set N%|up N%|down N%|mute|unmute|toggle]
   capri-pc media [status|play-pause|play|pause|next|prev|stop]
@@ -28,6 +32,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -492,6 +497,119 @@ def cmd_elevate(args: list[str]) -> int:
     return r.returncode
 
 
+DANGEROUS_BASH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\brm\s+-[^\n]*r[^\n]*f[^\n]*\s+/(?:\s|$|\*)"), "Destructive recursive delete targeting root `/`"),
+    (re.compile(r"\bmkfs(\.[a-z0-9]+)?\b"), "Filesystem formatting command (`mkfs`)"),
+    (re.compile(r"\bdd\s+[^\n]*\bof=/dev/"), "Raw block-device write (`dd of=/dev/...`)"),
+    (re.compile(r"\b(curl|wget)\b[^\n|]*\|\s*(ba)?sh\b"), "Unverified remote pipe-to-shell (`curl|bash`)"),
+    (re.compile(r"\bchmod\s+-[^\n]*R[^\n]*\s+777\s+/"), "Recursive world-writable permissions on root `/`"),
+    (re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;\s*:"), "Fork bomb pattern"),
+]
+
+
+def cmd_script(args: list[str]) -> int:
+    """Validate syntax and run a static security audit on a Bash or Python script without executing it."""
+    if len(args) < 2 or args[0].lower() != "check":
+        print("usage: capri-pc script check <path>", file=sys.stderr)
+        return 2
+    target = Path(os.path.expanduser(args[1])).resolve()
+    if not target.is_file():
+        print(f"not a file: {target}", file=sys.stderr)
+        return 1
+    src = target.read_text(encoding="utf-8", errors="replace")
+    first_line = src.splitlines()[0] if src.splitlines() else ""
+    is_py = target.suffix == ".py" or "python" in first_line
+    lang = "python" if is_py else "bash"
+    syntax_ok = True
+    syntax_error = ""
+    warnings: list[str] = []
+
+    if is_py:
+        try:
+            tree = ast.parse(src, filename=str(target))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                            warnings.append(f"line {node.lineno}: subprocess call with shell=True")
+                    if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+                        warnings.append(f"line {node.lineno}: dynamic {node.func.id}() call")
+                    if isinstance(node.func, ast.Attribute) and node.func.attr in ("system", "popen"):
+                        warnings.append(f"line {node.lineno}: shell execution .{node.func.attr}()")
+        except SyntaxError as exc:
+            syntax_ok = False
+            syntax_error = f"line {exc.lineno}: {exc.msg}"
+    else:
+        chk = _run(["bash", "-n", str(target)], timeout=5.0)
+        if chk.returncode != 0:
+            syntax_ok = False
+            syntax_error = chk.stderr.strip()
+        for pat, desc in DANGEROUS_BASH_PATTERNS:
+            if pat.search(src):
+                warnings.append(desc)
+
+    ok = syntax_ok and not warnings
+    report = {
+        "ok": ok,
+        "path": str(target),
+        "language": lang,
+        "syntax_ok": syntax_ok,
+        "syntax_error": syntax_error,
+        "security_warnings": warnings,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_top(args: list[str]) -> int:
+    """List top resource-consuming processes by CPU or memory."""
+    mode = args[0].lower() if args and not args[0].startswith("-") else "cpu"
+    if mode not in ("cpu", "mem"):
+        print("usage: capri-pc top [cpu|mem] [--limit N]", file=sys.stderr)
+        return 2
+    limit = 10
+    if "--limit" in args:
+        idx = args.index("--limit")
+        if idx + 1 < len(args) and args[idx + 1].isdigit():
+            limit = max(1, min(30, int(args[idx + 1])))
+    sort_key = "-%cpu" if mode == "cpu" else "-%mem"
+    r = _run(["ps", "-eo", "pid,pcpu,pmem,comm", f"--sort={sort_key}"], timeout=5.0)
+    lines = r.stdout.splitlines()[: limit + 1]
+    print("\n".join(lines))
+    return r.returncode
+
+
+def cmd_net(args: list[str]) -> int:
+    """Inspect network interfaces, routes, listening ports, or DNS resolution."""
+    sub = args[0].lower() if args else "status"
+    if sub == "ports":
+        r = _run(["ss", "-tulpn"], timeout=5.0)
+        print(r.stdout.strip() or r.stderr.strip())
+        return r.returncode
+    if sub == "dns":
+        r = _run(["getent", "hosts", "cloudflare.com", "github.com"], timeout=5.0)
+        print(r.stdout.strip() or "DNS resolution failed")
+        return r.returncode
+    if sub == "status":
+        addrs = _run(["ip", "-br", "addr"], timeout=5.0).stdout.strip()
+        routes = _run(["ip", "route"], timeout=5.0).stdout.strip()
+        print(f"=== Interfaces ===\n{addrs}\n=== Routes ===\n{routes}")
+        return 0
+    print("usage: capri-pc net [status|ports|dns]", file=sys.stderr)
+    return 2
+
+
+def cmd_containers(_args: list[str]) -> int:
+    """List local Podman or Docker containers."""
+    runtime = "podman" if shutil.which("podman") else ("docker" if shutil.which("docker") else None)
+    if not runtime:
+        print("no container runtime (podman/docker) found")
+        return 0
+    r = _run([runtime, "ps", "-a", "--format", "table {{.Names}}\t{{.Status}}\t{{.Image}}"], timeout=8.0)
+    print(r.stdout.strip() or r.stderr.strip() or "(no containers)")
+    return r.returncode
+
+
 def cmd_fix(args: list[str]) -> int:
     if not args or args[0].lower() == "list":
         for name, spec in FIX_RECIPES.items():
@@ -787,6 +905,14 @@ def main() -> int:
         return cmd_services(rest)
     if cmd == "elevate":
         return cmd_elevate(rest)
+    if cmd == "script":
+        return cmd_script(rest)
+    if cmd == "top":
+        return cmd_top(rest)
+    if cmd == "net":
+        return cmd_net(rest)
+    if cmd == "containers":
+        return cmd_containers(rest)
     if cmd == "fix":
         return cmd_fix(rest)
     if cmd == "files":

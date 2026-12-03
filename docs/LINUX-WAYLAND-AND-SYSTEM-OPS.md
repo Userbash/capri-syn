@@ -27,6 +27,8 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
   - `capri-pc doctor` — non-destructive health audit (failed user/system systemd units, recent journal errors, writable disk space ignoring immutable `composefs` roots, GPU thermals, PipeWire audio, DNS).
   - `capri-pc logs <unit> [--system] [--lines N] [--errors]` — unit log inspection with strict unit-name validation.
   - `capri-pc diagnose <unit> [--system]` — unit state, log tail, and automated Linux error pattern classification (port conflict, disk full, permission denied, OOM, connection refused, missing dependency).
+  - `capri-pc script check <path>` — syntax and static security audit for Bash (`bash -n` + destructive pattern scan) and Python (`ast.parse` + dangerous call scan) scripts before execution.
+  - `capri-pc top [cpu|mem] [--limit N]`, `capri-pc net [status|ports|dns]`, `capri-pc containers` — process, network/port/DNS, and Podman/Docker container inspection.
 - **Safe Remediation (Dry-Run by Default):**
   - `capri-pc services [failed|status <unit>|restart <unit> [--apply]]` — blocks critical system/Capri units (`basalt`, `dbus`, `systemd-logind`, `sddm`, `kwin`, `plasmashell`).
   - `capri-pc fix [list|<recipe> [--apply]]` — allowlisted reversible fixes (`restart-pipewire`, `reset-failed-units`, `restart-capri-voice`, `restart-capri-bridge`, `clean-thumbnails`, `flatpak-repair`).
@@ -51,5 +53,5 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: **PASS (0 warnings)**
 - `cargo test --locked --workspace`: **830 passed, 0 failed, 3 ignored**
 - `cargo build --release --locked`: **PASS**
-- Python test suites: **155/155 OK** (`test_capri_pc.py` 12/12, `test_capri_basalt_bridge.py` 7/7, `test_capri_voice.py` 48/48, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
+- Python test suites: **158/158 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 7/7, `test_capri_voice.py` 48/48, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
 - Static AST security audit across all Python tools: **0 dangerous calls** (`shell=True`, `eval`, `exec`, `os.system`, `os.popen`)

@@ -24,7 +24,10 @@ import socketserver
 import sys
 import threading
 import urllib.parse
-from typing import Any
+import urllib.request
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Callable
 
 DEFAULT_LISTEN_HOST = os.environ.get("CAPRI_BASALT_BRIDGE_HOST", "127.0.0.1")
 DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
@@ -57,6 +60,202 @@ _TRIM_ANCHOR: str | None = None
 _TOKEN_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE: dict[str, int] = {}
 _TOKEN_CACHE_MAX = 4096
+_VISION_CACHE_LOCK = threading.Lock()
+_VISION_DESC_CACHE: OrderedDict[str, str] = OrderedDict()
+_VISION_DESC_CACHE_MAX = 128
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[len("export "):].strip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        key, val = k.strip(), v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            out[key] = val
+    return out
+
+
+def _load_vision_settings() -> tuple[str, str, str, str]:
+    """Load optional vision backend (base_url, api_key, model, wire_api) from env or vision.env."""
+    env_file = Path(os.environ.get("CAPRI_VISION_ENV_FILE", str(Path.home() / ".config" / "synaps-avatar" / "vision.env")))
+    fenv = _parse_env_file(env_file)
+
+    def _get(name: str, default: str = "") -> str:
+        val = os.environ.get(name)
+        if val is not None and val.strip():
+            return val.strip()
+        return fenv.get(name, default).strip()
+
+    extra_file = _get("CAPRI_VISION_KEY_FILE")
+    extra_env = _parse_env_file(Path(os.path.expanduser(extra_file))) if extra_file else {}
+    base_url = _get("CAPRI_VISION_BASE_URL").rstrip("/")
+    api_key = _get("CAPRI_VISION_API_KEY")
+    if not api_key:
+        key_env = _get("CAPRI_VISION_API_KEY_ENV", "OPENAI_API_KEY")
+        api_key = (
+            os.environ.get(key_env, "").strip()
+            or fenv.get(key_env, "").strip()
+            or extra_env.get(key_env, "").strip()
+        )
+    model = _get("CAPRI_VISION_MODEL")
+    wire_api = _get("CAPRI_VISION_WIRE_API", "chat_completions").lower()
+    return base_url, api_key, model, wire_api
+
+
+def _has_multimodal_images(payload: dict[str, Any]) -> bool:
+    msgs = payload.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    for m in msgs:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                    return True
+    return False
+
+
+def _extract_image_url(part: dict[str, Any]) -> str:
+    iu = part.get("image_url")
+    if isinstance(iu, dict):
+        return str(iu.get("url") or "").strip()
+    if isinstance(iu, str):
+        return iu.strip()
+    return ""
+
+
+def _query_vision_backend(image_url: str, prompt: str) -> str:
+    """Call configured OpenAI-compatible Vision backend using stdlib urllib (zero extra deps)."""
+    base_url, api_key, model, wire_api = _load_vision_settings()
+    if not (base_url and api_key and model):
+        return "[Image omitted: vision backend not configured]"
+    if wire_api == "responses":
+        url = f"{base_url}/responses"
+        req_body: dict[str, Any] = {
+            "model": model,
+            "input": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prompt},
+                    {"type": "input_image", "image_url": image_url},
+                ],
+            }],
+            "max_output_tokens": 512,
+            "stream": False,
+        }
+    else:
+        url = f"{base_url}/chat/completions"
+        req_body = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "auto"}},
+                ],
+            }],
+            "max_tokens": 512,
+            "stream": False,
+        }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(req_body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    if isinstance(data.get("choices"), list) and data["choices"]:
+        content = (data["choices"][0].get("message") or {}).get("content")
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+    if isinstance(data.get("output_text"), str) and data["output_text"].strip():
+        return data["output_text"].strip()
+    if isinstance(data.get("output"), list):
+        parts = [
+            p.get("text", "")
+            for item in data["output"]
+            if isinstance(item, dict)
+            for p in (item.get("content") or [])
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+        if parts:
+            return "\n".join(parts).strip()
+    return "[Vision backend returned empty description]"
+
+
+def resolve_multimodal_images(
+    payload: dict[str, Any],
+    vision_fn: Callable[[str, str], str] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Replace multimodal `image_url`/`input_image` parts with cached text descriptions so
+    text-only local Basalt receives rich visual context without base64 bloat in its 64K window."""
+    if not _has_multimodal_images(payload):
+        return payload, 0
+
+    fn = vision_fn or _query_vision_backend
+    msgs = payload.get("messages") or []
+    new_msgs: list[Any] = []
+    replaced = 0
+    for m in msgs:
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            new_msgs.append(m)
+            continue
+        text_hints = [
+            str(p.get("text") or "").strip()
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text") and p.get("text")
+        ]
+        prompt = " ".join(text_hints).strip() or "Describe this image concisely, including any visible text or UI state."
+        new_parts: list[Any] = []
+        for p in m["content"]:
+            if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"):
+                img_url = _extract_image_url(p)
+                if not img_url:
+                    continue
+                cache_key = hashlib.sha256(f"{img_url}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
+                with _VISION_CACHE_LOCK:
+                    desc = _VISION_DESC_CACHE.get(cache_key)
+                    if desc is not None:
+                        _VISION_DESC_CACHE.move_to_end(cache_key)
+                if desc is None:
+                    try:
+                        desc = fn(img_url, prompt)
+                    except Exception as exc:
+                        desc = f"[Vision error: {exc}]"
+                    else:
+                        with _VISION_CACHE_LOCK:
+                            _VISION_DESC_CACHE[cache_key] = desc
+                            while len(_VISION_DESC_CACHE) > _VISION_DESC_CACHE_MAX:
+                                _VISION_DESC_CACHE.popitem(last=False)
+                new_parts.append({"type": "text", "text": f"[Visual context from vision model]: {desc}"})
+                replaced += 1
+            else:
+                new_parts.append(p)
+        updated_m = dict(m)
+        updated_m["content"] = new_parts
+        new_msgs.append(updated_m)
+
+    if replaced == 0:
+        return payload, 0
+    out = dict(payload)
+    out["messages"] = new_msgs
+    return out, replaced
 
 
 def _group_anchor(group: list[dict[str, Any]]) -> str:
@@ -381,6 +580,11 @@ def make_handler(upstream: str, max_body_bytes: int = MAX_BODY_BYTES):
                             parsed["model"] = resolve_raw_model(parsed["model"], upstream)
                         if FORCE_REASONING_EFFORT and self.path.startswith("/v1/chat/completions"):
                             parsed["reasoning_effort"] = FORCE_REASONING_EFFORT
+                        # Resolve any multimodal images BEFORE acquiring Basalt's INFERENCE_LOCK
+                        # so vision HTTP latency never blocks local parallel=1 inference.
+                        parsed, img_count = resolve_multimodal_images(parsed)
+                        if img_count:
+                            self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
                         parsed, dropped = trim_messages_for_context(parsed)
                         if dropped:
                             self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)

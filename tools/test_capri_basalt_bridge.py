@@ -312,6 +312,46 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         c2 = bridge._estimate_tokens(msg)
         self.assertEqual(c1, c2)
 
+    def test_vision_middleware_resolves_images_and_caches_by_sha256(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_vision(url: str, prompt: str) -> str:
+            calls.append((url, prompt))
+            return "Terminal window showing 0 errors"
+
+        payload = {
+            "model": "Qwen3.8-Flash-Next-UD-IQ2_XS",
+            "messages": [
+                {"role": "system", "content": "You are Capri."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "What is on screen?"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUFBQQ=="}},
+                    ],
+                },
+            ],
+        }
+        bridge._VISION_DESC_CACHE.clear()
+        out1, count1 = bridge.resolve_multimodal_images(payload, vision_fn=fake_vision)
+        self.assertEqual(count1, 1)
+        self.assertEqual(len(calls), 1)
+        parts = out1["messages"][1]["content"]
+        self.assertTrue(all(p["type"] == "text" for p in parts))
+        self.assertTrue(any("Terminal window showing 0 errors" in p["text"] for p in parts))
+
+        # Second call with same image + prompt hits SHA-256 cache (no duplicate API call).
+        out2, count2 = bridge.resolve_multimodal_images(payload, vision_fn=fake_vision)
+        self.assertEqual(count2, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out1["messages"], out2["messages"])
+
+        # Text-only payload passes through untouched with 0 overhead.
+        text_only = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        out3, count3 = bridge.resolve_multimodal_images(text_only, vision_fn=fake_vision)
+        self.assertEqual(count3, 0)
+        self.assertIs(out3, text_only)
+
 
 if __name__ == "__main__":
     unittest.main()

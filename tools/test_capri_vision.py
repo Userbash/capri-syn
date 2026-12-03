@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Unit & integration tests for capri-vision (Wayland capture, Pillow optimization,
+frame differencing, OpenAI Chat/Responses vision client, caching, and MCP stdio)."""
+
+from __future__ import annotations
+
+import base64
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+
+def _load_capri_vision():
+    path = Path(__file__).resolve().parent / "capri-vision"
+    loader = importlib.machinery.SourceFileLoader("capri_vision_mod", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def _make_png_bytes(size: tuple[int, int] = (320, 200), color: tuple[int, int, int] = (20, 120, 220), mode: str = "RGB") -> bytes:
+    buf = io.BytesIO()
+    if mode == "RGBA":
+        img = Image.new("RGBA", size, (*color, 255))
+    else:
+        img = Image.new("RGB", size, color)
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class CapriVisionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_capri_vision()
+
+    def setUp(self) -> None:
+        self.mod.clear_vision_cache()
+
+    def test_optimize_image_downscales_and_converts_rgba_to_jpeg(self) -> None:
+        raw_png = _make_png_bytes(size=(2560, 1440), color=(40, 180, 90), mode="RGBA")
+        data_url, meta = self.mod.optimize_image_bytes(raw_png, max_dim=1280, quality=80)
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+        self.assertEqual(meta["orig_width"], 2560)
+        self.assertEqual(meta["orig_height"], 1440)
+        self.assertLessEqual(meta["width"], 1280)
+        self.assertLessEqual(meta["height"], 720)
+        self.assertEqual(meta["width"], 1280)
+        self.assertEqual(meta["height"], 720)
+        decoded = base64.b64decode(data_url.split(",", 1)[1])
+        with Image.open(io.BytesIO(decoded)) as out_img:
+            self.assertEqual(out_img.format, "JPEG")
+            self.assertEqual(out_img.mode, "RGB")
+            self.assertEqual(out_img.size, (1280, 720))
+
+    def test_optimize_image_preserves_small_image_dimensions(self) -> None:
+        raw_png = _make_png_bytes(size=(320, 200), color=(200, 50, 50), mode="RGB")
+        data_url, meta = self.mod.optimize_image_bytes(raw_png, max_dim=1280, quality=82)
+        self.assertEqual((meta["width"], meta["height"]), (320, 200))
+        self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
+
+    def test_frame_diff_mad_identical_and_changed(self) -> None:
+        a = _make_png_bytes(size=(320, 180), color=(10, 10, 10))
+        b = _make_png_bytes(size=(320, 180), color=(10, 10, 10))
+        c = _make_png_bytes(size=(320, 180), color=(210, 210, 210))
+        self.assertAlmostEqual(self.mod.compute_frame_diff_mad(a, b), 0.0, places=3)
+        self.assertGreater(self.mod.compute_frame_diff_mad(a, c), 150.0)
+
+    def test_select_distinct_frames_deduplicates_static_burst(self) -> None:
+        f1 = _make_png_bytes(size=(200, 120), color=(20, 20, 20))
+        f2 = _make_png_bytes(size=(200, 120), color=(20, 20, 20))
+        f3 = _make_png_bytes(size=(200, 120), color=(220, 40, 40))
+        f4 = _make_png_bytes(size=(200, 120), color=(220, 40, 40))
+        kept = self.mod.select_distinct_frames([f1, f2, f3, f4], diff_threshold=5.0)
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(kept[0][0], 0)
+        self.assertEqual(kept[1][0], 2)
+
+    def test_load_env_file_parses_export_and_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / "vision.env"
+            env_path.write_text(
+                '# comment\n'
+                'export CAPRI_VISION_BASE_URL="https://example.invalid/v1"\n'
+                "CAPRI_VISION_MODEL='vision-test-1'\n"
+                'CAPRI_VISION_API_KEY=tok_test_12345\n',
+                encoding="utf-8",
+            )
+            parsed = self.mod.parse_env_file(env_path)
+            self.assertEqual(parsed["CAPRI_VISION_BASE_URL"], "https://example.invalid/v1")
+            self.assertEqual(parsed["CAPRI_VISION_MODEL"], "vision-test-1")
+            self.assertEqual(parsed["CAPRI_VISION_API_KEY"], "tok_test_12345")
+
+    def test_build_chat_completions_payload_and_extract_text(self) -> None:
+        cfg = self.mod.VisionConfig(
+            base_url="https://example.invalid/v1",
+            api_key="secret-key",
+            model="test-vision",
+            wire_api="chat_completions",
+            detail="high",
+            max_dim=1280,
+            timeout_s=30.0,
+        )
+        url, payload = self.mod.build_vision_request(cfg, ["data:image/jpeg;base64,AAA"], "Describe screen")
+        self.assertEqual(url, "https://example.invalid/v1/chat/completions")
+        self.assertEqual(payload["model"], "test-vision")
+        content = payload["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertEqual(content[1]["image_url"]["detail"], "high")
+        extracted = self.mod.extract_response_text({
+            "choices": [{"message": {"content": "Terminal showing pytest green"}}]
+        })
+        self.assertEqual(extracted, "Terminal showing pytest green")
+
+    def test_build_responses_payload_and_extract_text(self) -> None:
+        cfg = self.mod.VisionConfig(
+            base_url="https://example.invalid/v1",
+            api_key="secret-key",
+            model="test-vision",
+            wire_api="responses",
+            detail="low",
+            max_dim=1280,
+            timeout_s=30.0,
+        )
+        url, payload = self.mod.build_vision_request(cfg, ["data:image/jpeg;base64,BBB"], "What app is open?")
+        self.assertEqual(url, "https://example.invalid/v1/responses")
+        self.assertEqual(payload["model"], "test-vision")
+        parts = payload["input"][0]["content"]
+        self.assertEqual(parts[0]["type"], "input_text")
+        self.assertEqual(parts[1]["type"], "input_image")
+        self.assertEqual(parts[1]["image_url"], "data:image/jpeg;base64,BBB")
+        extracted = self.mod.extract_response_text({
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "VS Code editor"}]}
+            ]
+        })
+        self.assertEqual(extracted, "VS Code editor")
+
+    def test_analyze_images_uses_sha256_cache(self) -> None:
+        cfg = self.mod.VisionConfig(
+            base_url="https://example.invalid/v1",
+            api_key="secret-key",
+            model="test-vision",
+            wire_api="chat_completions",
+            detail="auto",
+            max_dim=640,
+            timeout_s=15.0,
+        )
+        img_bytes = _make_png_bytes((120, 80), (10, 200, 10))
+        fake_resp = mock.Mock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"choices": [{"message": {"content": "Green box"}}]}
+        fake_resp.text = ""
+
+        with mock.patch.object(self.mod._HTTP_SESSION, "post", return_value=fake_resp) as post_mock:
+            r1 = self.mod.analyze_images(cfg, [img_bytes], prompt="What color?")
+            r2 = self.mod.analyze_images(cfg, [img_bytes], prompt="What color?")
+            self.assertEqual(r1["text"], "Green box")
+            self.assertFalse(r1["cached"])
+            self.assertEqual(r2["text"], "Green box")
+            self.assertTrue(r2["cached"])
+            self.assertEqual(post_mock.call_count, 1)
+
+    def test_analyze_file_rejects_missing_and_oversized(self) -> None:
+        cfg = self.mod.VisionConfig(
+            base_url="https://example.invalid/v1",
+            api_key="secret-key",
+            model="test-vision",
+        )
+        with self.assertRaises(FileNotFoundError):
+            self.mod.read_image_file("/nonexistent/path/to/image.png")
+
+        with tempfile.TemporaryDirectory() as td:
+            big = Path(td) / "huge.png"
+            big.write_bytes(b"0" * 128)
+            with self.assertRaises(ValueError):
+                self.mod.read_image_file(str(big), max_bytes=64)
+
+    def test_redact_secrets_never_leaks_api_key(self) -> None:
+        redacted = self.mod.redact_secret("Error calling Bearer dummy-api-token-999 endpoint", "dummy-api-token-999")
+        self.assertNotIn("dummy-api-token-999", redacted)
+        self.assertIn("<REDACTED>", redacted)
+
+    def test_mcp_protocol_initialize_list_and_status(self) -> None:
+        resp_init = self.mod.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        })
+        self.assertEqual(resp_init["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(resp_init["result"]["serverInfo"]["name"], "capri-vision")
+
+        resp_list = self.mod.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+        })
+        names = {t["name"] for t in resp_list["result"]["tools"]}
+        self.assertTrue({"vision_status", "vision_see_screen", "vision_watch_burst", "vision_analyze_file"}.issubset(names))
+
+        resp_ping = self.mod.handle_mcp_request({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        self.assertEqual(resp_ping["result"], {})
+
+        resp_unknown = self.mod.handle_mcp_request({"jsonrpc": "2.0", "id": 4, "method": "unknown/method"})
+        self.assertIn("error", resp_unknown)
+
+    def test_needs_visual_escalation_heuristic(self) -> None:
+        self.assertFalse(self.mod.prompt_needs_visual_model("Прочитай ошибку в терминале"))
+        self.assertFalse(self.mod.prompt_needs_visual_model("What app is open right now?"))
+        self.assertTrue(self.mod.prompt_needs_visual_model("Что происходит на видео и какого цвета кнопка?"))
+        self.assertTrue(self.mod.prompt_needs_visual_model("Describe the chart and image layout"))
+
+    def test_fast_cascade_early_exits_on_rich_atspi_without_ocr(self) -> None:
+        rich_atspi = {
+            "ok": True,
+            "apps": ["Konsole (1 win)"],
+            "active_app": "Konsole",
+            "active_window": "bash — Konsole",
+            "text": "ERROR: connection refused on port 8081 while connecting to local bridge service. Check systemctl --user status.",
+            "nodes": 14,
+            "elapsed_ms": 18,
+        }
+        ocr_calls: list[bytes] = []
+
+        def fake_ocr(_raw: bytes) -> dict:
+            ocr_calls.append(_raw)
+            return {"ok": True, "text": "ocr fallback", "lines": 1, "elapsed_ms": 200}
+
+        res = self.mod.read_screen_fast(
+            mode="active",
+            atspi_fn=lambda: rich_atspi,
+            capture_fn=lambda _m: _make_png_bytes((200, 120), (30, 30, 30)),
+            ocr_fn=fake_ocr,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["tier"], "atspi")
+        self.assertIn("connection refused", res["text"])
+        self.assertEqual(len(ocr_calls), 0, "OCR must be skipped when AT-SPI2 already has rich text")
+
+    def test_fast_cascade_runs_ocr_when_atspi_sparse_and_caches_frame(self) -> None:
+        sparse_atspi = {"ok": True, "apps": ["resources (1 win)"], "active_app": "", "active_window": "", "text": "", "nodes": 0, "elapsed_ms": 20}
+        frame = _make_png_bytes((240, 140), (15, 45, 90))
+        ocr_calls = 0
+
+        def fake_ocr(_raw: bytes) -> dict:
+            nonlocal ocr_calls
+            ocr_calls += 1
+            return {"ok": True, "text": "Память: 18.4 ГиБ из 47.0 ГиБ", "lines": 2, "elapsed_ms": 140}
+
+        r1 = self.mod.read_screen_fast(
+            mode="active",
+            atspi_fn=lambda: sparse_atspi,
+            capture_fn=lambda _m: frame,
+            ocr_fn=fake_ocr,
+        )
+        r2 = self.mod.read_screen_fast(
+            mode="active",
+            atspi_fn=lambda: sparse_atspi,
+            capture_fn=lambda _m: frame,
+            ocr_fn=fake_ocr,
+        )
+        self.assertEqual(r1["tier"], "ocr")
+        self.assertIn("Память: 18.4", r1["text"])
+        self.assertFalse(r1["ocr_cached"])
+        self.assertTrue(r2["ocr_cached"])
+        self.assertEqual(ocr_calls, 1, "Identical frame must hit OCR SHA-256 cache")
+
+    def test_smart_cascade_uses_local_first_and_escalates_for_visual_prompts(self) -> None:
+        cfg = self.mod.VisionConfig(base_url="https://example.invalid/v1", api_key="dummy-key", model="v1")
+        frame = _make_png_bytes((240, 140), (80, 20, 20))
+        sparse_atspi = {"ok": True, "apps": ["Brave (1 win)"], "active_app": "Brave", "active_window": "Docs", "text": "", "nodes": 0, "elapsed_ms": 15}
+        vision_calls = 0
+
+        def fake_vision(_cfg, _imgs, prompt="", **_kw):
+            nonlocal vision_calls
+            vision_calls += 1
+            return {"ok": True, "text": "Red video player with play button", "cached": False, "model": "v1"}
+
+        # 1. Text query -> stays local (0 Vision API calls!)
+        r_text = self.mod.smart_see(
+            cfg,
+            mode="active",
+            prompt="Прочитай текст ошибки в окне",
+            atspi_fn=lambda: sparse_atspi,
+            capture_fn=lambda _m: frame,
+            ocr_fn=lambda _b: {"ok": True, "text": "TypeError: undefined is not a function at line 42", "lines": 2, "elapsed_ms": 120},
+            vision_fn=fake_vision,
+        )
+        self.assertEqual(r_text["tier"], "ocr")
+        self.assertEqual(vision_calls, 0)
+
+        # 2. Visual query -> escalates to Codex Vision (reusing already-captured frame!)
+        r_vis = self.mod.smart_see(
+            cfg,
+            mode="active",
+            prompt="Что нарисовано на картинке в видео?",
+            atspi_fn=lambda: sparse_atspi,
+            capture_fn=lambda _m: frame,
+            ocr_fn=lambda _b: {"ok": True, "text": "YouTube", "lines": 1, "elapsed_ms": 120},
+            vision_fn=fake_vision,
+        )
+        self.assertEqual(r_vis["tier"], "vision")
+        self.assertEqual(vision_calls, 1)
+        self.assertIn("Red video player", r_vis["text"])
+
+    def test_mcp_exposes_fast_and_smart_tools(self) -> None:
+        resp_list = self.mod.handle_mcp_request({"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+        names = {t["name"] for t in resp_list["result"]["tools"]}
+        self.assertTrue({"vision_read_fast", "vision_smart"}.issubset(names))
+
+    def test_run_local_ocr_hits_perceptual_mad_cache_on_minor_jitter(self) -> None:
+        f1 = _make_png_bytes((200, 120), (40, 40, 40))
+        f2 = _make_png_bytes((200, 120), (41, 40, 40))  # 1-level jitter, different SHA-256, MAD < 1.5
+        fake_res = mock.Mock(txts=["Build passed"])
+        fake_eng = mock.Mock(return_value=fake_res)
+        with mock.patch.object(self.mod, "_get_ocr_engine", return_value=fake_eng):
+            if self.mod._np is None:
+                return
+            r1 = self.mod.run_local_ocr(f1)
+            r2 = self.mod.run_local_ocr(f2)
+            self.assertFalse(r1["ocr_cached"])
+            self.assertTrue(r2["ocr_cached"])
+            self.assertEqual(r2["text"], "Build passed")
+            self.assertEqual(fake_eng.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

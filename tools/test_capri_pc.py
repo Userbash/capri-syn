@@ -249,6 +249,18 @@ class CapriPcSecurityAndTddTest(unittest.TestCase):
             self.assertEqual(self.pc.cmd_net(["ports"]), 0)
         self.assertIn("8080", out2.getvalue())
 
+    def test_see_delegates_to_capri_vision_without_shell(self) -> None:
+        ok = subprocess.CompletedProcess([], 0, '{"ok": true, "text": "KDE desktop"}\n', "")
+        out = io.StringIO()
+        with mock.patch.object(self.pc.shutil, "which", return_value="/usr/local/bin/capri-vision"), \
+                mock.patch.object(self.pc, "_run", return_value=ok) as m_run, \
+                redirect_stdout(out):
+            rc = self.pc.cmd_see(["active", "read", "the", "error"])
+        self.assertEqual(rc, 0)
+        self.assertIn("KDE desktop", out.getvalue())
+        cmd = m_run.call_args[0][0]
+        self.assertEqual(cmd, ["/usr/local/bin/capri-vision", "see", "active", "--prompt", "read the error"])
+
 
 if __name__ == "__main__":
     unittest.main()

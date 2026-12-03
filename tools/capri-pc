@@ -22,6 +22,7 @@ Usage:
   capri-pc media [status|play-pause|play|pause|next|prev|stop]
   capri-pc open <app|url|path>                  Open an app alias, Flatpak ID, URL, or file/folder
   capri-pc screenshot [full|active]             Save screenshot and copy to Wayland clipboard
+  capri-pc see [full|active|burst|file <path>] [prompt...]  Analyze screen/window/burst/image via capri-vision
   capri-pc clipboard [get|set <text>]           Read or write Wayland clipboard
   capri-pc notify <title> [body]                Send a desktop notification
   capri-pc display [list]                       Show connected displays and modes
@@ -813,6 +814,46 @@ def cmd_screenshot(args: list[str]) -> int:
     return r.returncode
 
 
+def cmd_see(args: list[str]) -> int:
+    """Delegate read-only desktop/image vision analysis to `capri-vision`."""
+    vision_bin = shutil.which("capri-vision")
+    if not vision_bin:
+        local_candidate = Path(__file__).resolve().parent / "capri-vision"
+        if local_candidate.is_file():
+            vision_bin = str(local_candidate)
+    if not vision_bin:
+        print("capri-vision binary not found", file=sys.stderr)
+        return 1
+
+    sub = args[0].lower() if args else "smart"
+    if sub in ("fast", "smart"):
+        mode = args[1].lower() if len(args) >= 2 and args[1].lower() in ("full", "active") else "active"
+        rest = args[2:] if len(args) >= 2 and args[1].lower() in ("full", "active") else args[1:]
+        prompt = " ".join(rest).strip()
+        cmd = [vision_bin, sub, mode] + (["--prompt", prompt] if (sub == "smart" and prompt) else [])
+    elif sub in ("full", "active"):
+        prompt = " ".join(args[1:]).strip()
+        cmd = [vision_bin, "see", sub] + (["--prompt", prompt] if prompt else [])
+    elif sub == "burst":
+        prompt = " ".join(args[1:]).strip()
+        cmd = [vision_bin, "burst"] + (["--prompt", prompt] if prompt else [])
+    elif sub == "file" and len(args) >= 2:
+        prompt = " ".join(args[2:]).strip()
+        cmd = [vision_bin, "file", args[1]] + (["--prompt", prompt] if prompt else [])
+    elif sub == "status":
+        cmd = [vision_bin, "status"]
+    else:
+        prompt = " ".join(args).strip()
+        cmd = [vision_bin, "smart", "active"] + (["--prompt", prompt] if prompt else [])
+
+    r = _run(cmd, timeout=60.0)
+    if r.stdout:
+        print(r.stdout.strip())
+    if r.stderr:
+        print(r.stderr.strip(), file=sys.stderr)
+    return r.returncode
+
+
 def cmd_clipboard(args: list[str]) -> int:
     sub = args[0].lower() if args else "get"
     if sub == "get":
@@ -925,6 +966,8 @@ def main() -> int:
         return cmd_open(rest)
     if cmd == "screenshot":
         return cmd_screenshot(rest)
+    if cmd == "see":
+        return cmd_see(rest)
     if cmd == "clipboard":
         return cmd_clipboard(rest)
     if cmd == "notify":

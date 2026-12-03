@@ -1,0 +1,1239 @@
+#!/usr/bin/env python3
+"""capri-vision: Safe Wayland/X11 screen & video vision sidecar and MCP server for Capri.
+
+Provides non-interactive desktop capture (KDE Plasma 6 Wayland `spectacle`, wlroots `grim`,
+X11 `scrot`), Pillow LANCZOS downscaling & JPEG compression, fast Mean Absolute Difference
+(MAD) frame differencing for multi-frame/live bursts, and an OpenAI-compatible Vision client
+supporting both `/v1/chat/completions` (`image_url`) and `/v1/responses` (`input_image`).
+
+All endpoint URLs, model IDs, and API keys are loaded strictly from environment variables
+or a private env file (`~/.config/synaps-avatar/vision.env`, mode 0600) — never hardcoded.
+
+CLI usage:
+  capri-vision status
+  capri-vision see [full|active] [--prompt TEXT] [--detail auto|low|high] [--max-dim N]
+  capri-vision burst [--frames N] [--interval SEC] [--mode full|active] [--prompt TEXT]
+  capri-vision watch [--interval SEC] [--threshold N] [--cooldown SEC] [--prompt TEXT]
+  capri-vision file <path> [--prompt TEXT] [--timestamp SEC] [--detail auto|low|high]
+  capri-vision mcp
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+import requests
+from PIL import Image, ImageChops
+from requests.adapters import HTTPAdapter
+
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover
+    _np = None
+
+SERVER_VERSION = "0.2.0"
+PROTOCOL_VERSION = "2024-11-05"
+DEFAULT_ENV_FILE = Path.home() / ".config" / "synaps-avatar" / "vision.env"
+MAX_IMAGE_FILE_BYTES = 25 * 1024 * 1024  # 25 MiB safety cap
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"}
+DEFAULT_SCREEN_PROMPT = (
+    "Describe concisely what is currently visible on the user's screen: active application, "
+    "main content, any visible errors, terminal output, or UI state. Reply concisely in the "
+    "language of the prompt (Russian if unspecified)."
+)
+VISUAL_PROMPT_RE = re.compile(
+    r"\b("
+    r"image|picture|photo|video|color|colour|chart|graph|plot|game|animation|design|layout|draw|icon|avatar|face|look like|"
+    r"картинк\w*|изображ\w*|фото\w*|видео\w*|цвет\w*|график\w*|диаграмм\w*|игр\w*|анимац\w*|дизайн\w*|вёрстк\w*|верстк\w*|выгляд\w*|нарисован\w*|рисун\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HTTP_SESSION = requests.Session()
+_HTTP_ADAPTER = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+_HTTP_SESSION.mount("https://", _HTTP_ADAPTER)
+_HTTP_SESSION.mount("http://", _HTTP_ADAPTER)
+
+_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="capri-vision")
+_CACHE_LOCK = threading.Lock()
+_VISION_CACHE: OrderedDict[str, str] = OrderedDict()
+_VISION_CACHE_MAX = 64
+_OCR_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_OCR_CACHE_MAX = 64
+_LAST_OCR_FRAME: tuple[bytes, dict[str, Any]] | None = None
+_OCR_INIT_LOCK = threading.Lock()
+_OCR_ENGINE: Any = None
+_OCR_UNAVAILABLE = False
+
+
+@dataclass(frozen=True)
+class VisionConfig:
+    base_url: str
+    api_key: str
+    model: str
+    wire_api: str = "chat_completions"
+    detail: str = "auto"
+    max_dim: int = 1280
+    timeout_s: float = 45.0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url and self.api_key and self.model)
+
+
+def clear_vision_cache() -> None:
+    global _LAST_OCR_FRAME
+    with _CACHE_LOCK:
+        _VISION_CACHE.clear()
+        _OCR_CACHE.clear()
+        _LAST_OCR_FRAME = None
+
+
+def prompt_needs_visual_model(prompt: str) -> bool:
+    """Return True if the prompt asks about visual/graphical content that OCR/AT-SPI2 cannot answer."""
+    return bool(prompt and VISUAL_PROMPT_RE.search(prompt))
+
+
+def _get_ocr_engine() -> Any:
+    """Lazily initialize a fast CPU ONNX RapidOCR singleton (PP-OCRv4 mobile det + PP-OCRv5 ESLAV rec)."""
+    global _OCR_ENGINE, _OCR_UNAVAILABLE
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_UNAVAILABLE:
+        return None
+    with _OCR_INIT_LOCK:
+        if _OCR_ENGINE is not None:
+            return _OCR_ENGINE
+        if _OCR_UNAVAILABLE:
+            return None
+        try:
+            # Silence RapidOCR INFO logs so MCP stdio JSON-RPC stdout stays 100% clean.
+            logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+            from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+            threads = max(2, min(8, os.cpu_count() or 4))
+            _OCR_ENGINE = RapidOCR(params={
+                "Global.use_cls": False,
+                "Det.ocr_version": OCRVersion.PPOCRV4,
+                "Det.model_type": ModelType.MOBILE,
+                "Det.limit_side_len": 736,
+                "Rec.lang_type": LangRec.ESLAV,
+                "Rec.ocr_version": OCRVersion.PPOCRV5,
+                "Rec.model_type": ModelType.MOBILE,
+                "Rec.rec_batch_num": 16,
+                "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+            })
+            return _OCR_ENGINE
+        except Exception as exc:
+            _OCR_UNAVAILABLE = True
+            sys.stderr.write(f"[capri-vision] RapidOCR unavailable: {exc}\n")
+            sys.stderr.flush()
+            return None
+
+
+def prewarm_ocr_async() -> None:
+    """Pre-load RapidOCR ONNX sessions on a daemon thread so the first MCP call has 0 ms init cost."""
+    def _warm() -> None:
+        eng = _get_ocr_engine()
+        if eng is not None and _np is not None:
+            try:
+                eng(_np.zeros((64, 64, 3), dtype=_np.uint8))
+            except Exception:
+                pass
+    threading.Thread(target=_warm, name="capri-vision-ocr-warm", daemon=True).start()
+
+
+def run_local_ocr(raw_bytes: bytes, max_dim: int = 1024, mad_cache_threshold: float = 1.5) -> dict[str, Any]:
+    """Run local CPU ONNX OCR (Russian + English) with SHA-256 + perceptual MAD frame caching (0 VRAM, 0 API tokens)."""
+    global _LAST_OCR_FRAME
+    frame_hash = hashlib.sha256(raw_bytes).hexdigest()
+    with _CACHE_LOCK:
+        cached = _OCR_CACHE.get(frame_hash)
+        if cached is not None:
+            _OCR_CACHE.move_to_end(frame_hash)
+            out = dict(cached)
+            out["ocr_cached"] = True
+            return out
+        last_entry = _LAST_OCR_FRAME
+
+    # Fast perceptual cache hit (<1 ms): tolerate tiny clock/cursor jitter without re-running ONNX.
+    if last_entry is not None and mad_cache_threshold > 0.0:
+        try:
+            if compute_frame_diff_mad(last_entry[0], raw_bytes) < mad_cache_threshold:
+                out = dict(last_entry[1])
+                out["ocr_cached"] = True
+                return out
+        except Exception:
+            pass
+
+    engine = _get_ocr_engine()
+    if engine is None or _np is None:
+        return {"ok": False, "text": "", "lines": 0, "elapsed_ms": 0, "ocr_cached": False, "error": "RapidOCR unavailable"}
+
+    t0 = time.perf_counter()
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        rgb = img.convert("RGB")
+        if rgb.width > max_dim or rgb.height > max_dim:
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        arr = _np.asarray(rgb)
+
+    res = engine(arr)
+    txts = [str(t).strip() for t in (getattr(res, "txts", None) or []) if str(t).strip()]
+    text = "\n".join(txts)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    payload = {
+        "ok": True,
+        "text": text,
+        "lines": len(txts),
+        "elapsed_ms": elapsed_ms,
+        "ocr_cached": False,
+    }
+    with _CACHE_LOCK:
+        _OCR_CACHE[frame_hash] = dict(payload)
+        while len(_OCR_CACHE) > _OCR_CACHE_MAX:
+            _OCR_CACHE.popitem(last=False)
+        _LAST_OCR_FRAME = (raw_bytes, dict(payload))
+    return payload
+
+
+_ATSPI_SUBPROCESS_SCRIPT = """
+import json, time
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+    raise SystemExit(0)
+
+t0 = time.perf_counter()
+deadline = t0 + 0.22
+desktop = Atspi.get_desktop(0)
+apps, texts = [], []
+seen = set()
+active_app, active_win = "", ""
+
+def walk(node, depth=0):
+    if len(texts) >= 60 or depth > 6 or time.perf_counter() > deadline:
+        return
+    try:
+        name = (node.get_name() or "").strip()
+        txt = ""
+        try:
+            ti = node.get_text_iface()
+            if ti:
+                n = min(ti.get_character_count(), 240)
+                if n > 0:
+                    txt = (ti.get_text(0, n) or "").strip()
+        except Exception:
+            pass
+        piece = txt or name
+        if piece and piece not in seen and len(piece) > 1:
+            seen.add(piece)
+            texts.append(piece[:200])
+        for i in range(min(node.get_child_count(), 32)):
+            if time.perf_counter() > deadline:
+                break
+            ch = node.get_child_at_index(i)
+            if ch:
+                walk(ch, depth + 1)
+    except Exception:
+        pass
+
+for i in range(desktop.get_child_count()):
+    if time.perf_counter() > deadline:
+        break
+    app = desktop.get_child_at_index(i)
+    if not app:
+        continue
+    aname = (app.get_name() or "").strip()
+    n_wins = app.get_child_count()
+    if n_wins > 0:
+        apps.append(f"{aname} ({n_wins} win)")
+        for j in range(n_wins):
+            win = app.get_child_at_index(j)
+            if win and win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                active_app = aname
+                active_win = (win.get_name() or "").strip()
+                walk(win)
+
+print(json.dumps({
+    "ok": True,
+    "apps": apps[:15],
+    "active_app": active_app,
+    "active_window": active_win,
+    "text": "\\n".join(texts),
+    "nodes": len(texts),
+    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+}, ensure_ascii=False))
+"""
+
+
+def scan_atspi_fast(timeout_s: float = 0.4) -> dict[str, Any]:
+    """Tier 0: Fast bounded AT-SPI2 accessibility tree scan (0 VRAM, 0 API tokens)."""
+    t0 = time.perf_counter()
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+
+        deadline = t0 + min(0.25, timeout_s)
+        desktop = Atspi.get_desktop(0)
+        apps: list[str] = []
+        texts: list[str] = []
+        seen: set[str] = set()
+        active_app, active_win = "", ""
+
+        def _walk(node: Any, depth: int = 0) -> None:
+            if len(texts) >= 60 or depth > 6 or time.perf_counter() > deadline:
+                return
+            try:
+                name = (node.get_name() or "").strip()
+                txt = ""
+                try:
+                    ti = node.get_text_iface()
+                    if ti:
+                        n = min(ti.get_character_count(), 240)
+                        if n > 0:
+                            txt = (ti.get_text(0, n) or "").strip()
+                except Exception:
+                    pass
+                piece = txt or name
+                if piece and piece not in seen and len(piece) > 1:
+                    seen.add(piece)
+                    texts.append(piece[:200])
+                for idx in range(min(node.get_child_count(), 32)):
+                    if time.perf_counter() > deadline:
+                        break
+                    ch = node.get_child_at_index(idx)
+                    if ch:
+                        _walk(ch, depth + 1)
+            except Exception:
+                pass
+
+        for idx in range(desktop.get_child_count()):
+            if time.perf_counter() > deadline:
+                break
+            app = desktop.get_child_at_index(idx)
+            if not app:
+                continue
+            aname = (app.get_name() or "").strip()
+            n_wins = app.get_child_count()
+            if n_wins > 0:
+                apps.append(f"{aname} ({n_wins} win)")
+                for j in range(n_wins):
+                    win = app.get_child_at_index(j)
+                    if win and win.get_state_set().contains(Atspi.StateType.ACTIVE):
+                        active_app = aname
+                        active_win = (win.get_name() or "").strip()
+                        _walk(win)
+        return {
+            "ok": True,
+            "apps": apps[:15],
+            "active_app": active_app,
+            "active_window": active_win,
+            "text": "\n".join(texts),
+            "nodes": len(texts),
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+    except Exception:
+        pass
+
+    # Fallback when running inside an isolated venv without system PyGObject (`gi`):
+    sys_py = "/usr/bin/python3"
+    if not os.path.isfile(sys_py):
+        return {"ok": False, "apps": [], "active_app": "", "active_window": "", "text": "", "nodes": 0, "elapsed_ms": 0}
+    try:
+        res = subprocess.run(
+            [sys_py, "-c", _ATSPI_SUBPROCESS_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=max(0.2, timeout_s),
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout.strip().splitlines()[-1])
+    except Exception:
+        pass
+    return {
+        "ok": False,
+        "apps": [],
+        "active_app": "",
+        "active_window": "",
+        "text": "",
+        "nodes": 0,
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+    }
+
+
+def read_screen_fast(
+    mode: str = "active",
+    force_ocr: bool = False,
+    atspi_fn: Callable[[], dict[str, Any]] | None = None,
+    capture_fn: Callable[[str], bytes] | None = None,
+    ocr_fn: Callable[[bytes], dict[str, Any]] | None = None,
+    return_frame: bool = False,
+) -> dict[str, Any]:
+    """Tier 0 + Tier 1 parallel cascade: runs AT-SPI2 and Wayland capture concurrently,
+    early-exiting on rich AT-SPI2 text and falling back to cached CPU RapidOCR (0 API tokens)."""
+    t0 = time.perf_counter()
+    eff_mode = "active" if mode == "active" else "full"
+    run_atspi = atspi_fn or scan_atspi_fast
+    run_cap = capture_fn or capture_screen_bytes
+
+    # Parallel fan-out: overlap AT-SPI2 D-Bus scan and Wayland screenshot capture.
+    fut_atspi = _EXECUTOR.submit(run_atspi)
+    fut_cap = _EXECUTOR.submit(run_cap, eff_mode)
+
+    try:
+        atspi = fut_atspi.result(timeout=0.5)
+    except Exception:
+        atspi = {"ok": False, "apps": [], "active_app": "", "active_window": "", "text": "", "nodes": 0, "elapsed_ms": 0}
+
+    atspi_text = str(atspi.get("text") or "").strip()
+    if not force_ocr and len(atspi_text) >= 60:
+        # Early exit: AT-SPI2 already gave rich semantic UI text; skip OCR completely!
+        out: dict[str, Any] = {
+            "ok": True,
+            "tier": "atspi",
+            "text": atspi_text,
+            "apps": atspi.get("apps", []),
+            "active_app": atspi.get("active_app", ""),
+            "active_window": atspi.get("active_window", ""),
+            "ocr_cached": False,
+            "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+        }
+        if return_frame:
+            try:
+                out["_frame"] = fut_cap.result(timeout=1.5)
+            except Exception:
+                out["_frame"] = None
+        return out
+
+    raw_frame = fut_cap.result(timeout=10.0)
+    frame_hash = hashlib.sha256(raw_frame).hexdigest()
+    ocr_res: dict[str, Any] | None = None
+    if ocr_fn is None:
+        ocr_res = run_local_ocr(raw_frame)
+    else:
+        with _CACHE_LOCK:
+            cached = _OCR_CACHE.get(frame_hash)
+            if cached is not None:
+                _OCR_CACHE.move_to_end(frame_hash)
+                ocr_res = dict(cached)
+                ocr_res["ocr_cached"] = True
+        if ocr_res is None:
+            ocr_res = dict(ocr_fn(raw_frame))
+            ocr_res.setdefault("ocr_cached", False)
+            with _CACHE_LOCK:
+                _OCR_CACHE[frame_hash] = dict(ocr_res)
+                while len(_OCR_CACHE) > _OCR_CACHE_MAX:
+                    _OCR_CACHE.popitem(last=False)
+
+    ocr_text = str(ocr_res.get("text") or "").strip()
+    combined = ocr_text if ocr_text else atspi_text
+    out = {
+        "ok": bool(ocr_res.get("ok") or atspi.get("ok")),
+        "tier": "ocr" if ocr_text else "atspi",
+        "text": combined,
+        "lines": int(ocr_res.get("lines", 0)),
+        "apps": atspi.get("apps", []),
+        "active_app": atspi.get("active_app", ""),
+        "active_window": atspi.get("active_window", ""),
+        "ocr_cached": bool(ocr_res.get("ocr_cached", False)),
+        "ocr_ms": int(ocr_res.get("elapsed_ms", 0)),
+        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+    }
+    if return_frame:
+        out["_frame"] = raw_frame
+    return out
+
+
+def smart_see(
+    cfg: VisionConfig,
+    mode: str = "active",
+    prompt: str = DEFAULT_SCREEN_PROMPT,
+    detail: str | None = None,
+    atspi_fn: Callable[[], dict[str, Any]] | None = None,
+    capture_fn: Callable[[str], bytes] | None = None,
+    ocr_fn: Callable[[bytes], dict[str, Any]] | None = None,
+    vision_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """3-tier auto-cascade: Tier 0 (AT-SPI2) -> Tier 1 (RapidOCR ONNX CPU) -> Tier 2 (Codex Vision).
+    Stays 100% local & fast (~50-350 ms, 0 tokens) for text/app/error queries, and escalates to
+    Vision API only when the prompt requires visual comprehension or local text is empty."""
+    run_vis = vision_fn or analyze_images
+    run_cap = capture_fn or capture_screen_bytes
+    eff_mode = "active" if mode == "active" else "full"
+
+    if prompt_needs_visual_model(prompt) and cfg.configured:
+        raw = run_cap(eff_mode)
+        res = dict(run_vis(cfg, [raw], prompt=prompt, detail=detail))
+        res["tier"] = "vision"
+        return res
+
+    fast = read_screen_fast(
+        mode=eff_mode,
+        atspi_fn=atspi_fn,
+        capture_fn=capture_fn,
+        ocr_fn=ocr_fn,
+        return_frame=True,
+    )
+    frame = fast.pop("_frame", None)
+    if len(str(fast.get("text") or "").strip()) >= 20 or not cfg.configured:
+        return fast
+
+    # Escalate to Tier 2 reusing the already-captured frame (zero duplicate screenshot).
+    raw = frame if frame is not None else run_cap(eff_mode)
+    res = dict(run_vis(cfg, [raw], prompt=prompt, detail=detail))
+    res["tier"] = "vision"
+    return res
+
+
+def redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "<REDACTED>")
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse a simple KEY=VALUE or `export KEY="VALUE"` env file safely without shell execution."""
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[len("export "):].strip()
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            out[key] = val
+    return out
+
+
+def load_config(env_file: Path | None = None) -> VisionConfig:
+    """Load vision settings from process env with fallback to private vision.env file."""
+    path = env_file or Path(os.environ.get("CAPRI_VISION_ENV_FILE", str(DEFAULT_ENV_FILE)))
+    file_env = parse_env_file(path)
+
+    def _get(name: str, default: str = "") -> str:
+        val = os.environ.get(name)
+        if val is not None and val.strip():
+            return val.strip()
+        return file_env.get(name, default).strip()
+
+    # Optional secondary env file (e.g. an existing CLI provider key file)
+    extra_key_file = _get("CAPRI_VISION_KEY_FILE")
+    extra_env = parse_env_file(Path(os.path.expanduser(extra_key_file))) if extra_key_file else {}
+
+    base_url = _get("CAPRI_VISION_BASE_URL").rstrip("/")
+    api_key = _get("CAPRI_VISION_API_KEY")
+    if not api_key:
+        key_env_name = _get("CAPRI_VISION_API_KEY_ENV", "OPENAI_API_KEY")
+        api_key = (
+            os.environ.get(key_env_name, "").strip()
+            or file_env.get(key_env_name, "").strip()
+            or extra_env.get(key_env_name, "").strip()
+        )
+    model = _get("CAPRI_VISION_MODEL")
+    wire_api = _get("CAPRI_VISION_WIRE_API", "chat_completions").lower()
+    if wire_api not in ("chat_completions", "responses"):
+        wire_api = "chat_completions"
+    detail = _get("CAPRI_VISION_DETAIL", "auto").lower()
+    if detail not in ("auto", "low", "high"):
+        detail = "auto"
+    try:
+        max_dim = max(256, min(2048, int(_get("CAPRI_VISION_MAX_DIM", "1280"))))
+    except ValueError:
+        max_dim = 1280
+    try:
+        timeout_s = max(5.0, min(180.0, float(_get("CAPRI_VISION_TIMEOUT", "45"))))
+    except ValueError:
+        timeout_s = 45.0
+    return VisionConfig(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        wire_api=wire_api,
+        detail=detail,
+        max_dim=max_dim,
+        timeout_s=timeout_s,
+    )
+
+
+def detect_capture_backend() -> str | None:
+    """Return the preferred non-interactive screen capture binary on this desktop."""
+    if shutil.which("spectacle"):
+        return "spectacle"
+    if shutil.which("grim"):
+        return "grim"
+    if shutil.which("scrot"):
+        return "scrot"
+    return None
+
+
+def capture_screen_bytes(mode: str = "full", timeout_s: float = 10.0) -> bytes:
+    """Capture full screen or active window silently into memory and clean up temp file."""
+    backend = detect_capture_backend()
+    if not backend:
+        raise RuntimeError("No supported screen capture tool found (install spectacle, grim, or scrot)")
+
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    tmp_base = Path(runtime_dir) if runtime_dir and Path(runtime_dir).is_dir() else Path(tempfile.gettempdir())
+    fd, tmp_path_str = tempfile.mkstemp(prefix="capri-vision-", suffix=".png", dir=str(tmp_base))
+    os.close(fd)
+    os.chmod(tmp_path_str, 0o600)
+    tmp_path = Path(tmp_path_str)
+    try:
+        if backend == "spectacle":
+            flag = "-a" if mode == "active" else "-f"
+            cmd = ["spectacle", "-b", "-n", flag, "-o", str(tmp_path)]
+        elif backend == "grim":
+            cmd = ["grim", str(tmp_path)]
+        else:
+            cmd = ["scrot", "-u", str(tmp_path)] if mode == "active" else ["scrot", str(tmp_path)]
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise RuntimeError(f"{backend} capture failed: {err}")
+        return tmp_path.read_bytes()
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def optimize_image_bytes(raw: bytes, max_dim: int = 1280, quality: int = 82) -> tuple[str, dict[str, int]]:
+    """Resize image proportionally with Pillow LANCZOS, convert to RGB, and encode as JPEG data URL."""
+    with Image.open(io.BytesIO(raw)) as img:
+        orig_w, orig_h = img.size
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        elif img.mode == "L":
+            img = img.convert("RGB")
+        else:
+            img = img.copy()
+
+        max_dim = max(256, min(2048, int(max_dim)))
+        if orig_w > max_dim or orig_h > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=max(40, min(95, quality)), optimize=True)
+        jpeg_bytes = buf.getvalue()
+        w, h = img.size
+
+    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+    meta = {
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "width": w,
+        "height": h,
+        "jpeg_bytes": len(jpeg_bytes),
+    }
+    return f"data:image/jpeg;base64,{b64}", meta
+
+
+def compute_frame_diff_mad(frame_a: bytes, frame_b: bytes) -> float:
+    """Fast Mean Absolute Difference (0..255) on 160x90 grayscale thumbnails (<1 ms CPU)."""
+    with Image.open(io.BytesIO(frame_a)) as ia, Image.open(io.BytesIO(frame_b)) as ib:
+        ga = ia.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+        gb = ib.convert("L").resize((160, 90), Image.Resampling.BILINEAR)
+        diff = ImageChops.difference(ga, gb)
+        hist = diff.histogram()
+        total_px = 160 * 90
+        weighted = sum(val * count for val, count in enumerate(hist))
+        return weighted / float(total_px)
+
+
+def select_distinct_frames(frames: list[bytes], diff_threshold: float = 3.0) -> list[tuple[int, bytes]]:
+    """Filter a burst of frames, always keeping frame 0 and any frame whose MAD > diff_threshold."""
+    if not frames:
+        return []
+    kept: list[tuple[int, bytes]] = [(0, frames[0])]
+    last = frames[0]
+    for idx in range(1, len(frames)):
+        if compute_frame_diff_mad(last, frames[idx]) >= diff_threshold:
+            kept.append((idx, frames[idx]))
+            last = frames[idx]
+    return kept
+
+
+def read_image_file(path_str: str, max_bytes: int = MAX_IMAGE_FILE_BYTES, timestamp_s: float | None = None) -> bytes:
+    """Safely read an image file (or extract a single frame from a video file via ffmpeg)."""
+    p = Path(os.path.expanduser(path_str)).resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"File not found: {path_str}")
+    if p.suffix.lower() in VIDEO_EXTENSIONS:
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("ffmpeg is required to extract frames from video files")
+        ts = max(0.0, float(timestamp_s or 0.0))
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{ts:.2f}", "-i", str(p),
+            "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=20.0, check=False)
+        if res.returncode != 0 or not res.stdout:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg frame extract failed: {err or res.returncode}")
+        return res.stdout
+
+    size = p.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"Image file too large ({size} bytes > {max_bytes} bytes limit)")
+    return p.read_bytes()
+
+
+def build_vision_request(
+    cfg: VisionConfig,
+    data_urls: list[str],
+    prompt: str,
+    detail: str | None = None,
+    max_tokens: int = 512,
+) -> tuple[str, dict[str, Any]]:
+    """Build an OpenAI `/v1/chat/completions` or `/v1/responses` multimodal request payload."""
+    eff_detail = (detail or cfg.detail or "auto").lower()
+    if eff_detail not in ("auto", "low", "high"):
+        eff_detail = "auto"
+
+    if cfg.wire_api == "responses":
+        content: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+        for u in data_urls:
+            content.append({"type": "input_image", "image_url": u})
+        return f"{cfg.base_url}/responses", {
+            "model": cfg.model,
+            "input": [{"role": "user", "content": content}],
+            "max_output_tokens": max_tokens,
+            "stream": False,
+        }
+
+    content = [{"type": "text", "text": prompt}]
+    for u in data_urls:
+        content.append({"type": "image_url", "image_url": {"url": u, "detail": eff_detail}})
+    return f"{cfg.base_url}/chat/completions", {
+        "model": cfg.model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+
+
+def extract_response_text(body: dict[str, Any]) -> str:
+    """Extract assistant text from either Chat Completions or Responses API JSON."""
+    if isinstance(body.get("choices"), list) and body["choices"]:
+        msg = body["choices"][0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)]
+            return "\n".join(parts).strip()
+
+    if isinstance(body.get("output_text"), str):
+        return body["output_text"].strip()
+
+    if isinstance(body.get("output"), list):
+        chunks: list[str] = []
+        for item in body["output"]:
+            if not isinstance(item, dict):
+                continue
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    chunks.append(part["text"])
+        if chunks:
+            return "\n".join(chunks).strip()
+    return ""
+
+
+def analyze_images(
+    cfg: VisionConfig,
+    raw_images: list[bytes],
+    prompt: str = DEFAULT_SCREEN_PROMPT,
+    detail: str | None = None,
+    max_dim: int | None = None,
+    max_tokens: int = 512,
+) -> dict[str, Any]:
+    """Optimize one or more raw image byte buffers and query the configured Vision API."""
+    if not cfg.configured:
+        raise RuntimeError(
+            "Vision backend is not configured. Set CAPRI_VISION_BASE_URL, CAPRI_VISION_API_KEY, "
+            "and CAPRI_VISION_MODEL (or configure ~/.config/synaps-avatar/vision.env)."
+        )
+    if not raw_images:
+        raise ValueError("No images provided")
+
+    eff_max_dim = max_dim if max_dim is not None else cfg.max_dim
+    eff_detail = detail or cfg.detail
+    data_urls: list[str] = []
+    metas: list[dict[str, int]] = []
+    hasher = hashlib.sha256()
+    hasher.update(f"{cfg.model}|{cfg.wire_api}|{eff_detail}|{eff_max_dim}|{prompt}".encode("utf-8"))
+    for raw in raw_images:
+        data_url, meta = optimize_image_bytes(raw, max_dim=eff_max_dim)
+        data_urls.append(data_url)
+        metas.append(meta)
+        hasher.update(hashlib.sha256(raw).digest())
+
+    cache_key = hasher.hexdigest()
+    with _CACHE_LOCK:
+        if cache_key in _VISION_CACHE:
+            _VISION_CACHE.move_to_end(cache_key)
+            return {
+                "ok": True,
+                "text": _VISION_CACHE[cache_key],
+                "cached": True,
+                "frames": len(data_urls),
+                "images": metas,
+                "model": cfg.model,
+            }
+
+    url, payload = build_vision_request(cfg, data_urls, prompt, detail=eff_detail, max_tokens=max_tokens)
+    headers = {
+        "Authorization": f"Bearer {cfg.api_key}",
+        "Content-Type": "application/json",
+    }
+
+    last_err = ""
+    t0 = time.monotonic()
+    for attempt in range(2):
+        try:
+            resp = _HTTP_SESSION.post(url, headers=headers, json=payload, timeout=cfg.timeout_s)
+        except requests.RequestException as exc:
+            last_err = redact_secret(str(exc), cfg.api_key)
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+            raise RuntimeError(f"Vision HTTP request failed: {last_err}") from exc
+
+        if resp.status_code == 200:
+            data = resp.json()
+            text = extract_response_text(data)
+            if not text:
+                raise RuntimeError("Vision API returned empty text response")
+            with _CACHE_LOCK:
+                _VISION_CACHE[cache_key] = text
+                while len(_VISION_CACHE) > _VISION_CACHE_MAX:
+                    _VISION_CACHE.popitem(last=False)
+            return {
+                "ok": True,
+                "text": text,
+                "cached": False,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "frames": len(data_urls),
+                "images": metas,
+                "model": cfg.model,
+            }
+
+        last_err = redact_secret(f"HTTP {resp.status_code}: {resp.text[:300]}", cfg.api_key)
+        if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+            time.sleep(0.8)
+            continue
+        raise RuntimeError(f"Vision API error ({last_err})")
+
+    raise RuntimeError(f"Vision API failed: {last_err}")
+
+
+def vision_status_report(cfg: VisionConfig) -> dict[str, Any]:
+    backend = detect_capture_backend()
+    return {
+        "ok": cfg.configured and backend is not None,
+        "configured": cfg.configured,
+        "capture_backend": backend,
+        "wire_api": cfg.wire_api,
+        "model": cfg.model or None,
+        "detail": cfg.detail,
+        "max_dim": cfg.max_dim,
+        "ffmpeg_available": bool(shutil.which("ffmpeg")),
+        "ocr_ready": not _OCR_UNAVAILABLE,
+        "cache_entries": len(_VISION_CACHE),
+        "ocr_cache_entries": len(_OCR_CACHE),
+    }
+
+
+def see_screen(
+    cfg: VisionConfig,
+    mode: str = "full",
+    prompt: str = DEFAULT_SCREEN_PROMPT,
+    detail: str | None = None,
+    max_dim: int | None = None,
+) -> dict[str, Any]:
+    raw = capture_screen_bytes(mode="active" if mode == "active" else "full")
+    return analyze_images(cfg, [raw], prompt=prompt, detail=detail, max_dim=max_dim)
+
+
+def watch_burst(
+    cfg: VisionConfig,
+    frames: int = 3,
+    interval_s: float = 1.0,
+    mode: str = "full",
+    diff_threshold: float = 3.0,
+    prompt: str | None = None,
+    detail: str | None = None,
+) -> dict[str, Any]:
+    count = max(2, min(6, int(frames)))
+    step = max(0.3, min(5.0, float(interval_s)))
+    captured: list[bytes] = []
+    for idx in range(count):
+        captured.append(capture_screen_bytes(mode="active" if mode == "active" else "full"))
+        if idx + 1 < count:
+            time.sleep(step)
+
+    distinct = select_distinct_frames(captured, diff_threshold=diff_threshold)
+    frame_bytes = [b for _, b in distinct]
+    eff_prompt = prompt or (
+        f"These {len(frame_bytes)} chronological desktop frames were captured ~{step:.1f}s apart "
+        "(static duplicate frames removed). Describe what is happening, what changed between frames, "
+        "and any important activity or errors. Reply concisely in Russian."
+    )
+    res = analyze_images(cfg, frame_bytes, prompt=eff_prompt, detail=detail)
+    res["captured_frames"] = count
+    res["distinct_frames"] = len(frame_bytes)
+    return res
+
+
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "vision_status",
+        "description": "Check whether Capri's desktop Vision backend, local RapidOCR, and Wayland/X11 capture are ready.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "vision_read_fast",
+        "description": (
+            "Ultra-fast local-only screen reader (0 API tokens, 0 VRAM): runs AT-SPI2 accessibility scan "
+            "and Wayland capture in parallel, falling back to local CPU RapidOCR (RU+EN) with SHA-256 caching. "
+            "Use FIRST for reading errors, terminals, open windows, logs, or text on screen."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["active", "full"], "default": "active"},
+                "force_ocr": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vision_smart",
+        "description": (
+            "Smart 3-tier cascade (AT-SPI2 -> CPU RapidOCR -> Codex Vision): answers text/window/error questions "
+            "locally in ~50-350 ms with 0 API tokens, and escalates to Vision model only for images/video/charts/UI visuals."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["active", "full"], "default": "active"},
+                "prompt": {"type": "string", "description": "Question about what is on screen."},
+                "detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "auto"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vision_see_screen",
+        "description": (
+            "Silently capture the user's current desktop (full screen or active window) and analyze it "
+            "using the configured Vision model. Read-only and non-interactive."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["full", "active"], "default": "full"},
+                "prompt": {"type": "string", "description": "What to look for or explain on the screen."},
+                "detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "auto"},
+                "max_dim": {"type": "integer", "minimum": 256, "maximum": 2048, "default": 1280},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vision_watch_burst",
+        "description": (
+            "Capture a short multi-frame sequence (2-6 frames) of the desktop with automatic frame-differencing "
+            "to observe live video, animations, progress, or UI changes. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frames": {"type": "integer", "minimum": 2, "maximum": 6, "default": 3},
+                "interval_s": {"type": "number", "minimum": 0.3, "maximum": 5.0, "default": 1.0},
+                "mode": {"type": "string", "enum": ["full", "active"], "default": "full"},
+                "prompt": {"type": "string", "description": "Question about the desktop activity/video."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vision_analyze_file",
+        "description": "Analyze a local image file (PNG/JPEG/WebP) or a video frame at an optional timestamp.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the local image or video file."},
+                "prompt": {"type": "string", "description": "What to analyze in the image."},
+                "timestamp_s": {"type": "number", "minimum": 0, "description": "Timestamp in seconds for video files."},
+                "detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "auto"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def handle_mcp_request(req: dict[str, Any], cfg: VisionConfig | None = None) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 MCP request dict and return response dict (or None for notifications)."""
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        client_proto = params.get("protocolVersion") or PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": client_proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "capri-vision", "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        active_cfg = cfg if cfg is not None else load_config()
+        try:
+            if name == "vision_status":
+                out = vision_status_report(active_cfg)
+            elif name == "vision_read_fast":
+                out = read_screen_fast(
+                    mode=str(args.get("mode", "active")),
+                    force_ocr=bool(args.get("force_ocr", False)),
+                )
+            elif name == "vision_smart":
+                out = smart_see(
+                    active_cfg,
+                    mode=str(args.get("mode", "active")),
+                    prompt=str(args.get("prompt") or DEFAULT_SCREEN_PROMPT),
+                    detail=args.get("detail"),
+                )
+            elif name == "vision_see_screen":
+                out = see_screen(
+                    active_cfg,
+                    mode=str(args.get("mode", "full")),
+                    prompt=str(args.get("prompt") or DEFAULT_SCREEN_PROMPT),
+                    detail=args.get("detail"),
+                    max_dim=args.get("max_dim"),
+                )
+            elif name == "vision_watch_burst":
+                out = watch_burst(
+                    active_cfg,
+                    frames=int(args.get("frames", 3)),
+                    interval_s=float(args.get("interval_s", 1.0)),
+                    mode=str(args.get("mode", "full")),
+                    prompt=args.get("prompt"),
+                )
+            elif name == "vision_analyze_file":
+                raw = read_image_file(str(args.get("path", "")), timestamp_s=args.get("timestamp_s"))
+                out = analyze_images(
+                    active_cfg,
+                    [raw],
+                    prompt=str(args.get("prompt") or DEFAULT_SCREEN_PROMPT),
+                    detail=args.get("detail"),
+                )
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown tool: {name}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def run_mcp_stdio() -> int:
+    prewarm_ocr_async()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = handle_mcp_request(req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+def run_watch_loop(cfg: VisionConfig, interval_s: float, threshold: float, cooldown_s: float, prompt: str) -> int:
+    prev: bytes | None = None
+    last_sent = 0.0
+    try:
+        while True:
+            frame = capture_screen_bytes("full")
+            now = time.monotonic()
+            mad = 100.0 if prev is None else compute_frame_diff_mad(prev, frame)
+            if mad >= threshold and (now - last_sent) >= cooldown_s:
+                res = analyze_images(cfg, [frame], prompt=prompt)
+                res["mad"] = round(mad, 2)
+                print(json.dumps(res, ensure_ascii=False), flush=True)
+                last_sent = now
+            prev = frame
+            time.sleep(max(0.5, interval_s))
+    except KeyboardInterrupt:
+        return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Capri Wayland/X11 Vision CLI & MCP server")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show vision configuration & capture backend status")
+    sub.add_parser("mcp", help="Run JSON-RPC 2.0 MCP server over stdio")
+
+    p_see = sub.add_parser("see", help="Capture screen or active window and analyze it via Vision API")
+    p_see.add_argument("mode", nargs="?", choices=["full", "active"], default="full")
+    p_see.add_argument("--prompt", default=DEFAULT_SCREEN_PROMPT)
+    p_see.add_argument("--detail", choices=["auto", "low", "high"], default=None)
+    p_see.add_argument("--max-dim", type=int, default=None)
+
+    p_fast = sub.add_parser("fast", help="Ultra-fast local AT-SPI2 + CPU RapidOCR screen reader (0 API tokens)")
+    p_fast.add_argument("mode", nargs="?", choices=["active", "full"], default="active")
+    p_fast.add_argument("--force-ocr", action="store_true")
+
+    p_smart = sub.add_parser("smart", help="3-tier cascade: AT-SPI2 -> CPU RapidOCR -> Vision API")
+    p_smart.add_argument("mode", nargs="?", choices=["active", "full"], default="active")
+    p_smart.add_argument("--prompt", default=DEFAULT_SCREEN_PROMPT)
+    p_smart.add_argument("--detail", choices=["auto", "low", "high"], default=None)
+
+    p_burst = sub.add_parser("burst", help="Capture multi-frame burst with frame differencing")
+    p_burst.add_argument("--frames", type=int, default=3)
+    p_burst.add_argument("--interval", type=float, default=1.0)
+    p_burst.add_argument("--mode", choices=["full", "active"], default="full")
+    p_burst.add_argument("--threshold", type=float, default=3.0)
+    p_burst.add_argument("--prompt", default=None)
+    p_burst.add_argument("--detail", choices=["auto", "low", "high"], default=None)
+
+    p_watch = sub.add_parser("watch", help="Continuously watch screen and emit JSON on meaningful changes")
+    p_watch.add_argument("--interval", type=float, default=2.0)
+    p_watch.add_argument("--threshold", type=float, default=6.0)
+    p_watch.add_argument("--cooldown", type=float, default=5.0)
+    p_watch.add_argument("--prompt", default=DEFAULT_SCREEN_PROMPT)
+
+    p_file = sub.add_parser("file", help="Analyze a local image or video frame")
+    p_file.add_argument("path")
+    p_file.add_argument("--prompt", default=DEFAULT_SCREEN_PROMPT)
+    p_file.add_argument("--timestamp", type=float, default=None)
+    p_file.add_argument("--detail", choices=["auto", "low", "high"], default=None)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "mcp":
+        return run_mcp_stdio()
+
+    cfg = load_config()
+    if args.cmd == "status":
+        print(json.dumps(vision_status_report(cfg), ensure_ascii=False, indent=2))
+        return 0 if cfg.configured else 1
+    if args.cmd == "see":
+        out = see_screen(cfg, mode=args.mode, prompt=args.prompt, detail=args.detail, max_dim=args.max_dim)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.cmd == "fast":
+        out = read_screen_fast(mode=args.mode, force_ocr=args.force_ocr)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.cmd == "smart":
+        out = smart_see(cfg, mode=args.mode, prompt=args.prompt, detail=args.detail)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.cmd == "burst":
+        out = watch_burst(
+            cfg,
+            frames=args.frames,
+            interval_s=args.interval,
+            mode=args.mode,
+            diff_threshold=args.threshold,
+            prompt=args.prompt,
+            detail=args.detail,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.cmd == "watch":
+        return run_watch_loop(cfg, args.interval, args.threshold, args.cooldown, args.prompt)
+    if args.cmd == "file":
+        raw = read_image_file(args.path, timestamp_s=args.timestamp)
+        out = analyze_images(cfg, [raw], prompt=args.prompt, detail=args.detail)
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

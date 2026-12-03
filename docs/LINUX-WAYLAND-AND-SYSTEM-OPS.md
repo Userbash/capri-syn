@@ -61,3 +61,19 @@ Built strictly via TDD (`tools/test_capri_pc.py`) using Python 3 stdlib and stan
 - `cargo build --release --locked`: **PASS**
 - Python test suites: **165/165 OK** (`test_capri_pc.py` 15/15, `test_capri_basalt_bridge.py` 9/9, `test_capri_voice.py` 53/53, `test_parity.py` 26/26, `test_capri_watch.py` 62/62)
 - Static AST security audit across all Python tools: **0 dangerous calls** (`shell=True`, `eval`, `exec`, `os.system`, `os.popen`)
+
+## 6. Desktop Vision Sidecar & Multimodal Bridge (`capri-vision`)
+
+When the primary local LLM is text-only, `tools/capri-vision` adds non-interactive desktop vision without bloating the local model's context window:
+
+- **Wayland/X11 capture**: Silent background capture via KDE Plasma 6 `spectacle -b -n` (or `grim` on wlroots, `scrot` on X11) into a `0600` temp file in `$XDG_RUNTIME_DIR`, deleted immediately after read.
+- **Pillow preprocessing**: Proportional LANCZOS downscale (`max_dim=1280` default) + RGB JPEG optimization (~60–150 KB per frame) + fast 160×90 grayscale Mean Absolute Difference (MAD) frame differencing for multi-frame bursts and live watching.
+- **Dual OpenAI wire API**: Supports both `/v1/chat/completions` (`image_url`) and `/v1/responses` (`input_image`), configured strictly through environment variables or a private `0600` file (`~/.config/synaps-avatar/vision.env`): `CAPRI_VISION_BASE_URL`, `CAPRI_VISION_API_KEY` (or `CAPRI_VISION_API_KEY_ENV` + `CAPRI_VISION_KEY_FILE`), `CAPRI_VISION_MODEL`, `CAPRI_VISION_WIRE_API`.
+- **3-tier fast cascade (`fast` / `smart`)**:
+  - **Tier 0 (AT-SPI2)** and **Wayland capture** execute in parallel on a bounded `ThreadPoolExecutor`: rich active-window accessibility trees exit immediately with 0 OCR/API cost.
+  - **Tier 1 (Local CPU ONNX RapidOCR)**: PP-OCRv4 mobile detector (`limit_side_len=736`) + PP-OCRv5 ESLAV (Russian + English) mobile recognizer, lazy warm singleton pre-warmed asynchronously in MCP mode, with SHA-256 frame caching (0 VRAM, 0 API tokens).
+  - **Tier 2 (Vision API escalation)**: Invoked only when the prompt requests visual/graphical comprehension (images, video, colors, charts, games, layouts) or local text is empty, reusing the already-captured frame.
+- **Interfaces**:
+  - CLI: `capri-vision status|fast|smart|see|burst|watch|file` and `capri-pc see [fast|smart|full|active|burst|file <path>] [prompt]`
+  - Stdio MCP server: `capri-vision mcp` (`vision_status`, `vision_read_fast`, `vision_smart`, `vision_see_screen`, `vision_watch_burst`, `vision_analyze_file`)
+  - Bridge middleware: `tools/capri-basalt-bridge` automatically resolves any incoming `image_url`/`input_image` parts via the configured vision backend (with SHA-256 LRU caching) *before* acquiring Basalt's `INFERENCE_LOCK`.

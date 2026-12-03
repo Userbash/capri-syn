@@ -228,7 +228,7 @@ impl WaylandDesktop {
         let now = Instant::now();
         if let Ok(g) = self.mons_cache.lock()
             && let Some((t, cached)) = g.as_ref()
-            && now.duration_since(*t) < Duration::from_secs(2)
+            && now.duration_since(*t) < Duration::from_secs(30)
         {
             return cached.clone();
         }

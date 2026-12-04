@@ -325,6 +325,46 @@ def _estimate_tokens(obj: Any) -> int:
     return count
 
 
+def _msg_plain_text(msg: dict[str, Any]) -> str:
+    """Extract plain text content from an OpenAI chat message (str or list of text blocks)."""
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c.strip()
+    if isinstance(c, list):
+        return "".join(
+            str(p.get("text") or "") for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text")
+        ).strip()
+    return ""
+
+
+def strip_degenerate_short_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Break 1-2 char assistant EOS degeneration loops in quantized local LLMs.
+
+    If conversation history accumulates >= 2 text-only assistant turns of length <= 2 chars
+    (e.g. aborted/degenerate single-letter replies), drop those broken assistant turns (and
+    their paired user prompt) before forwarding so the model does not few-shot imitate them.
+    """
+    short_indices: list[int] = []
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        if m.get("tool_calls"):
+            continue
+        txt = _msg_plain_text(m)
+        if 0 < len(txt) <= 2:
+            short_indices.append(idx)
+    if len(short_indices) < 2:
+        return messages, 0
+
+    drop_set: set[int] = set()
+    for idx in short_indices:
+        drop_set.add(idx)
+        if idx > 0 and isinstance(messages[idx - 1], dict) and messages[idx - 1].get("role") == "user":
+            drop_set.add(idx - 1)
+    cleaned = [m for idx, m in enumerate(messages) if idx not in drop_set]
+    return cleaned, len(short_indices)
+
+
 def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group non-system messages into atomic turns so assistant(tool_calls)+tool results stay paired."""
     groups: list[list[dict[str, Any]]] = []
@@ -600,6 +640,11 @@ def make_handler(
                         parsed, img_count = resolve_multimodal_images(parsed)
                         if img_count:
                             self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
+                        if isinstance(parsed.get("messages"), list):
+                            cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
+                            if degen_dropped:
+                                parsed["messages"] = cleaned_msgs
+                                self.log_message("anti-degeneration guard: stripped %d broken 1-2 char assistant turns", degen_dropped)
                         parsed, dropped = trim_messages_for_context(parsed)
                         if dropped:
                             self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)

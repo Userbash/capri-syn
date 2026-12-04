@@ -378,6 +378,23 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertNotIn("secret-token-xyz-987", txt)
         self.assertIn("<REDACTED>", txt)
 
+    def test_strip_degenerate_short_turns_breaks_single_letter_loop(self) -> None:
+        msgs = [
+            {"role": "system", "content": "You are Capri."},
+            {"role": "user", "content": "Привет"},
+            {"role": "assistant", "content": "Привет, чумба! Всё отлично."},
+            {"role": "user", "content": "Как дела?"},
+            {"role": "assistant", "content": "Д"},
+            {"role": "user", "content": "Почему по буквам?"},
+            {"role": "assistant", "content": "С"},
+            {"role": "user", "content": "Ответь нормально!"},
+        ]
+        cleaned, dropped = bridge.strip_degenerate_short_turns(msgs)
+        self.assertGreaterEqual(dropped, 2)
+        asst_texts = [m["content"] for m in cleaned if m.get("role") == "assistant"]
+        self.assertEqual(asst_texts, ["Привет, чумба! Всё отлично."])
+        self.assertEqual(cleaned[-1]["content"], "Ответь нормально!")
+
 
 if __name__ == "__main__":
     unittest.main()

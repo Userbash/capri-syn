@@ -961,12 +961,33 @@ class Tts:
             segs.append(('ru', tail))
         return segs
 
+    # Explicit Silero RU v5 stress marks (`+` before stressed vowel) for domain & persona words.
+    _RU_STRESS_FIX = (
+        (re.compile(r'\bкапри\b', re.IGNORECASE), 'к+апри'),
+        (re.compile(r'\bчумба\b', re.IGNORECASE), 'ч+умба'),
+        (re.compile(r'\bчумбы\b', re.IGNORECASE), 'ч+умбы'),
+        (re.compile(r'\bбазальт\b', re.IGNORECASE), 'баз+альт'),
+        (re.compile(r'\bбазальта\b', re.IGNORECASE), 'баз+альта'),
+        (re.compile(r'\bсинапс\b', re.IGNORECASE), 'син+апс'),
+        (re.compile(r'\bсинапса\b', re.IGNORECASE), 'син+апса'),
+        (re.compile(r'\bбаззайт\b', re.IGNORECASE), 'базз+айт'),
+        (re.compile(r'\bвейланд\b', re.IGNORECASE), 'в+ейланд'),
+        (re.compile(r'\bвизор\b', re.IGNORECASE), 'в+изор'),
+        (re.compile(r'\bгигабайт\b', re.IGNORECASE), 'гигаб+айт'),
+        (re.compile(r'\bгигабайта\b', re.IGNORECASE), 'гигаб+айта'),
+        (re.compile(r'\bмегабайт\b', re.IGNORECASE), 'мегаб+айт'),
+        (re.compile(r'\bмегабайта\b', re.IGNORECASE), 'мегаб+айта'),
+        (re.compile(r'\bмиллисекунд\b', re.IGNORECASE), 'миллисек+унд'),
+    )
+
     @classmethod
     def _prep_silero_ru_text(cls, text):
         cleaned = cls._clean_ru_text(text)
         if not cleaned:
             return ''
         cleaned = normalize_ru_tts_text(cleaned)
+        for pat, rep in cls._RU_STRESS_FIX:
+            cleaned = pat.sub(rep, cleaned)
         # Keep only Cyrillic, whitespace, and punctuation Silero understands (no mangled translit).
         cleaned = re.sub(r'[^А-Яа-яЁё\s.,!?;:\-—–+()«»"]', ' ', cleaned)
         cleaned = re.sub(r'\s+', ' ', cleaned).strip()

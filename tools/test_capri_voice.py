@@ -1114,6 +1114,13 @@ class RussianNaturalTts(unittest.TestCase):
         self.assertEqual(len(p2), 2400)
         self.assertEqual(len(calls), 1, "Second filler call must hit RAM cache with 0 ms synth")
 
+    def test_prep_silero_ru_applies_explicit_stress_marks(self):
+        out = CV.Tts._prep_silero_ru_text("Привет, чумба! Капри проверила Базальт и Синапс.")
+        self.assertIn("ч+умба", out.lower())
+        self.assertIn("к+апри", out.lower())
+        self.assertIn("баз+альт", out.lower())
+        self.assertIn("син+апс", out.lower())
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

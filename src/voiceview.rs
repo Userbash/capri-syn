@@ -1265,6 +1265,14 @@ impl Avatar {
                 let shapes: Vec<u8> = v.get("shapes").and_then(|x| x.as_array()).map(|a| a.iter().map(|s| s.as_u64().unwrap_or(0) as u8).collect()).unwrap_or_default();
                 self.voice.lips = Some(Lips { t0: now, step, shapes });
                 let text = voice::unmark(v.get("text").and_then(|t| t.as_str()).unwrap_or(""));
+                if let Some(tag) = v.get("emotion").and_then(|e| e.as_str()) {
+                    if let Some(h) = self.brain.as_mut() {
+                        h.brain.emotion.apply_tag(tag);
+                    }
+                    if let Some(m) = voice::mood_for_emotion_tag(tag) {
+                        self.set_mood(m, now);
+                    }
+                }
                 self.voice.caption = Some(text.clone());
                 self.voice_caption(&text, now);
                 self.voice_changed(cx);

@@ -177,6 +177,55 @@ impl HopKind {
     }
 }
 
+/// Lightweight emotional inertia state (Valence/Arousal) with exponential decay toward neutral.
+/// Zero heap allocations; lets expressions settle smoothly instead of snapping abruptly to Idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EmotionState {
+    /// Positive (>0) vs negative (<0) affect in [-1.0, 1.0].
+    pub valence: f32,
+    /// Excited (>0) vs calm/sleepy (<0) energy in [-1.0, 1.0].
+    pub arousal: f32,
+}
+
+impl EmotionState {
+    /// Exponential half-life in seconds before affect settles back toward neutral.
+    const HALF_LIFE_S: f32 = 18.0;
+
+    /// Apply a hidden voice emotion tag (`smirk`, `annoyed`, `excited`, `happy`, `calm`, `sigh`, `whisper`).
+    pub fn apply_tag(&mut self, tag: &str) {
+        let (dv, da) = match tag.trim().to_ascii_lowercase().as_str() {
+            "excited" => (0.7, 0.8),
+            "happy" | "smirk" => (0.6, 0.35),
+            "annoyed" => (-0.7, 0.55),
+            "calm" | "whisper" => (0.2, -0.5),
+            "sigh" => (-0.25, -0.45),
+            _ => return,
+        };
+        self.valence = (self.valence + dv).clamp(-1.0, 1.0);
+        self.arousal = (self.arousal + da).clamp(-1.0, 1.0);
+    }
+
+    /// Decay valence and arousal smoothly over `dt_s` seconds toward `(0.0, 0.0)`.
+    pub fn decay(&mut self, dt_s: f32) {
+        if dt_s <= 0.0 {
+            return;
+        }
+        let factor = 0.5_f32.powf(dt_s / Self::HALF_LIFE_S);
+        self.valence *= factor;
+        self.arousal *= factor;
+        if self.valence.abs() < 0.02 {
+            self.valence = 0.0;
+        }
+        if self.arousal.abs() < 0.02 {
+            self.arousal = 0.0;
+        }
+    }
+
+    pub fn is_neutral(self) -> bool {
+        self.valence == 0.0 && self.arousal == 0.0
+    }
+}
+
 /// Things on screen she reacts to (the view sees them; she decides).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Screen {
@@ -758,6 +807,8 @@ pub struct Brain {
     /// An ignored bid that covered his window leaves it before the sulk (false: sulks in place,
     /// then the far move; the gauntlet's B variant).
     pub sulk_leaves: bool,
+    /// Emotional inertia (Valence/Arousal) updated by hidden voice emotion tags and decayed on tick.
+    pub emotion: EmotionState,
     log: VecDeque<LogLine>,
     logged: u64,
     out: Vec<(f64, Intent)>,
@@ -830,6 +881,7 @@ impl Brain {
             arrivals: Bag::default(),
             emotes: Bag::default(),
             sulk_leaves: true,
+            emotion: EmotionState::default(),
             log: VecDeque::new(),
             logged: 0,
             out: Vec::new(),
@@ -1189,6 +1241,9 @@ impl Brain {
 
     /// Run every step due by `s.now`, reading `s` at the polls; the intents since last time.
     pub fn tick(&mut self, s: &Senses) -> Decision {
+        if !self.emotion.is_neutral() {
+            self.emotion.decay((s.now - self.t).max(0.0) as f32);
+        }
         for _ in 0..10_000 {
             let d = self.due();
             if d > s.now + EPS {
@@ -3732,5 +3787,17 @@ mod tests {
                 assert!(load <= b.tuning.move_cap_per_hour as f64 + 1.0, "{seed}: load {load} in the hour from {t0}");
             }
         }
+    }
+
+    #[test]
+    fn emotion_state_applies_tags_and_decays_smoothly_to_neutral() {
+        let mut e = EmotionState::default();
+        assert!(e.is_neutral());
+        e.apply_tag("annoyed");
+        assert!(e.valence < -0.5 && e.arousal > 0.4);
+        e.decay(18.0); // one half-life
+        assert!(e.valence > -0.4 && e.valence < -0.2);
+        e.decay(180.0); // long calm period settles cleanly to neutral
+        assert!(e.is_neutral());
     }
 }

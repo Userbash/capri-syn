@@ -513,6 +513,28 @@ fn sentences(s: &str, finished: bool) -> Vec<String> {
     out
 }
 
+/// Map a hidden emotion tag emitted by `capri-voice` (`say-start.emotion`) to an avatar `Mood`.
+pub fn mood_for_emotion_tag(tag: &str) -> Option<crate::anim::Mood> {
+    match tag.trim().to_ascii_lowercase().as_str() {
+        "annoyed" => Some(crate::anim::Mood::Annoyed),
+        "smirk" | "happy" | "excited" => Some(crate::anim::Mood::Talking),
+        "calm" | "sigh" | "whisper" => Some(crate::anim::Mood::Idle),
+        _ => None,
+    }
+}
+
+/// Decide whether to emit a zero-latency cached thinking filler (`{"op":"filler"}`) during a slow tool call.
+#[allow(dead_code)]
+pub fn should_emit_thinking_filler(
+    tool_elapsed_s: f64,
+    already_sent: bool,
+    voice_connected: bool,
+    speaking: bool,
+    quiet: bool,
+) -> bool {
+    !already_sent && voice_connected && !speaking && !quiet && tool_elapsed_s >= 1.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,5 +775,20 @@ mod tests {
             assert!(end_phrase(s), "should end hands-free: {s}");
         }
         assert!(!end_phrase("Привет Капри, проверь видеокарту"));
+    }
+
+    #[test]
+    fn emotion_tags_map_to_avatar_moods_and_filler_gate_respects_quiet_and_once() {
+        assert_eq!(mood_for_emotion_tag("annoyed"), Some(crate::anim::Mood::Annoyed));
+        assert_eq!(mood_for_emotion_tag("SMIRK"), Some(crate::anim::Mood::Talking));
+        assert_eq!(mood_for_emotion_tag("calm"), Some(crate::anim::Mood::Idle));
+        assert_eq!(mood_for_emotion_tag("unknown"), None);
+
+        assert!(!should_emit_thinking_filler(1.0, false, true, false, false));
+        assert!(should_emit_thinking_filler(1.6, false, true, false, false));
+        assert!(!should_emit_thinking_filler(2.0, true, true, false, false), "emit at most once per turn");
+        assert!(!should_emit_thinking_filler(2.0, false, false, false, false), "requires live voice");
+        assert!(!should_emit_thinking_filler(2.0, false, true, true, false), "never overlap speech");
+        assert!(!should_emit_thinking_filler(2.0, false, true, false, true), "respect quiet/DND");
     }
 }

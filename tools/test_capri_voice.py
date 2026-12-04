@@ -1110,8 +1110,13 @@ class RussianNaturalTts(unittest.TestCase):
             p1, txt1 = t.get_filler(0)
             p2, txt2 = t.get_filler(0)
         self.assertEqual(txt1, txt2)
-        self.assertEqual(len(p1), 2400)
-        self.assertEqual(len(p2), 2400)
+        # Cached filler must include lead (>=20 ms) and tail (>=150 ms) silence padding so PipeWire never clips ends
+        lead_min = int(CV.TTS_RATE * 0.02)
+        tail_min = int(CV.TTS_RATE * 0.15)
+        self.assertGreaterEqual(len(p1), 2400 + lead_min + tail_min)
+        self.assertEqual(len(p1), len(p2))
+        self.assertTrue(CV.np.allclose(p1[:lead_min], 0.0))
+        self.assertTrue(CV.np.allclose(p1[-tail_min:], 0.0))
         self.assertEqual(len(calls), 1, "Second filler call must hit RAM cache with 0 ms synth")
 
     def test_prep_silero_ru_applies_explicit_stress_marks(self):
@@ -1220,6 +1225,15 @@ class RussianNaturalTts(unittest.TestCase):
         # Empty / whitespace text is ignored
         q.enqueue({"text": "   ", "ms": {}})
         self.assertEqual(len(q), 0)
+
+    def test_aux_pool_is_bounded_thread_pool_executor(self):
+        pool = CV._make_aux_pool(max_workers=2)
+        try:
+            self.assertEqual(pool._max_workers, 2)
+            fut = pool.submit(lambda x: x * 2, 21)
+            self.assertEqual(fut.result(timeout=2.0), 42)
+        finally:
+            pool.shutdown(wait=True)
 
 
 if __name__ == '__main__':

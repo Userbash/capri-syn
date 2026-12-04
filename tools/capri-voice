@@ -990,22 +990,36 @@ class Tts:
     _FILLER_PHRASES = ('Хм...', 'Ща гляну.', 'Секунду.', 'Ага.')
 
     def get_filler(self, idx=None):
-        """Return (pcm, text) for a tiny cached Russian thinking filler (0 ms synth after first use)."""
-        cache = getattr(self, '_filler_cache', None)
-        if cache is None:
-            cache = {}
-            self._filler_cache = cache
+        """Return (pcm, text) for a cached Russian thinking filler with PipeWire lead/tail silence padding."""
+        lock = getattr(self, '_filler_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._filler_lock = lock
         phrases = self._FILLER_PHRASES
         if idx is None:
             idx = int(time.time() * 10) % len(phrases)
         else:
             idx = int(idx) % len(phrases)
         phrase = phrases[idx]
-        if phrase in cache:
-            return cache[phrase].copy(), phrase
-        pcm = self(phrase)
-        cache[phrase] = np.asarray(pcm, dtype=np.float32).copy()
-        return cache[phrase].copy(), phrase
+        with lock:
+            cache = getattr(self, '_filler_cache', None)
+            if cache is None:
+                cache = {}
+                self._filler_cache = cache
+            if phrase in cache:
+                return cache[phrase].copy(), phrase
+        pcm = np.asarray(self(phrase), dtype=np.float32)
+        if len(pcm):
+            lead = np.zeros(int(TTS_RATE * 0.03), dtype=np.float32)
+            tail = np.zeros(int(TTS_RATE * 0.20), dtype=np.float32)
+            pcm = np.concatenate([lead, pcm, tail])
+        with lock:
+            cache = getattr(self, '_filler_cache', None)
+            if cache is None:
+                cache = {}
+                self._filler_cache = cache
+            cache[phrase] = pcm.copy()
+        return pcm.copy(), phrase
 
     @classmethod
     def _clean_ru_text(cls, text):
@@ -2419,6 +2433,14 @@ class Gate:
         self.heard.append((time.monotonic(), secs))
 
 
+import concurrent.futures
+
+
+def _make_aux_pool(max_workers: int = 2) -> concurrent.futures.ThreadPoolExecutor:
+    """Create a bounded worker pool for auxiliary non-blocking voice tasks (filler, SFX, BPM probe)."""
+    return concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix='voice-aux')
+
+
 class Voice:
     def __init__(self):
         self.lock = threading.Lock()
@@ -2456,6 +2478,7 @@ class Voice:
         self.cv = threading.Condition(self.lock)
         self.turns = []          # timings, last 20
         self.cur = {}
+        self._aux_pool = _make_aux_pool(max_workers=2)
         threading.Thread(target=self._synth_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
 
@@ -3652,7 +3675,7 @@ class Voice:
                     p = None
                     try:
                         pcm_f, _ = self.tts.get_filler(msg.get('idx'))
-                        if len(pcm_f):
+                        if len(pcm_f) and self.playing is None and not self.play_q and not self.say_q:
                             raw = (np.clip(pcm_f, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
                             p = subprocess.Popen(
                                 ['pw-play', '--rate', str(TTS_RATE), '--channels', '1', '--format', 's16', '--raw',
@@ -3664,7 +3687,7 @@ class Voice:
                         log(f'filler: playback skipped ({e})')
                     finally:
                         _reap_proc(p, timeout=0.5)
-                threading.Thread(target=_play_filler, name='voice-filler', daemon=True).start()
+                self._aux_pool.submit(_play_filler)
         elif op == 'sfx':
             if not WIN and msg.get('name') == 'teleport':
                 def _play_sfx():
@@ -3680,7 +3703,7 @@ class Voice:
                         log(f'sfx: playback skipped ({e})')
                     finally:
                         _reap_proc(p, timeout=0.5)
-                threading.Thread(target=_play_sfx, name='teleport-sfx', daemon=True).start()
+                self._aux_pool.submit(_play_sfx)
         elif op == 'bpm-probe':
             if not WIN and not getattr(self, '_bpm_probing', False):
                 self._bpm_probing = True
@@ -3706,7 +3729,7 @@ class Voice:
                     finally:
                         _reap_proc(p, timeout=0.5)
                         self._bpm_probing = False
-                threading.Thread(target=_probe_bpm, name='bpm-probe', daemon=True).start()
+                self._aux_pool.submit(_probe_bpm)
         elif op == 'stats':
             w = self.wake_n
             self.emit(ev='stats', mic_open=self.rec is not None, mic_mode=self.cur.get('mode') if self.rec is not None else None,

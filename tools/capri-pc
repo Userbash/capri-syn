@@ -34,6 +34,7 @@ Usage:
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import json
 import os
 import re
@@ -42,7 +43,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 APP_ALIASES: dict[str, list[str]] = {
     "brave": ["flatpak", "run", "com.brave.Browser"],
@@ -252,12 +253,41 @@ def _parse_failed_units(output: str) -> list[str]:
     return units
 
 
+def _run_parallel(tasks: dict[str, Callable[[], Any]], max_workers: int = 6) -> dict[str, Any]:
+    """Execute independent read-only probe callables concurrently and return key-mapped results."""
+    if not tasks:
+        return {}
+    if len(tasks) == 1:
+        k, fn = next(iter(tasks.items()))
+        return {k: fn()}
+    results: dict[str, Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
+        futs = {pool.submit(fn): key for key, fn in tasks.items()}
+        for fut, key in futs.items():
+            results[key] = fut.result()
+    return results
+
+
 def cmd_doctor() -> int:
-    """Run a comprehensive non-destructive Linux health audit."""
+    """Run a comprehensive non-destructive Linux health audit with parallel read-only probes."""
     issues: list[dict[str, Any]] = []
 
-    user_failed = _parse_failed_units(_run(["systemctl", "--user", "--failed", "--no-legend", "--plain"]).stdout)
-    sys_failed = _parse_failed_units(_run(["systemctl", "--failed", "--no-legend", "--plain"]).stdout)
+    probes = _run_parallel({
+        "user_failed": lambda: _run(["systemctl", "--user", "--failed", "--no-legend", "--plain"]).stdout,
+        "sys_failed": lambda: _run(["systemctl", "--failed", "--no-legend", "--plain"]).stdout,
+        "df": lambda: _run(["df", "-h", "-P", "/", "/var/home"]).stdout,
+        "gpu": lambda: _run([
+            "nvidia-smi",
+            "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+            "--format=csv,noheader",
+        ]).stdout.strip(),
+        "vol": lambda: _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]),
+        "dns": lambda: _run(["getent", "hosts", "cloudflare.com"], timeout=3.0),
+        "journal": lambda: _run(["journalctl", "--user", "-p", "err..emerg", "--since", "1 hour ago", "-n", "30", "--no-pager"]).stdout,
+    }, max_workers=7)
+
+    user_failed = _parse_failed_units(probes["user_failed"])
+    sys_failed = _parse_failed_units(probes["sys_failed"])
     for u in user_failed:
         issues.append({"area": "systemd_user", "severity": "error", "detail": f"Failed user unit: {u}",
                        "hint": f"Run `capri-pc diagnose {u}` to inspect logs."})
@@ -266,7 +296,7 @@ def cmd_doctor() -> int:
                        "hint": f"Run `capri-pc diagnose {u} --system` to inspect logs."})
 
     # Disk space check (skip read-only immutable roots like Bazzite/Silverblue composefs)
-    df_out = _run(["df", "-h", "-P", "/", "/var/home"]).stdout
+    df_out = probes["df"]
     seen_mounts: set[str] = set()
     for line in df_out.splitlines()[1:]:
         parts = line.split()
@@ -288,11 +318,7 @@ def cmd_doctor() -> int:
                     })
 
     # GPU thermal/VRAM check
-    gpu_raw = _run([
-        "nvidia-smi",
-        "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
-        "--format=csv,noheader",
-    ]).stdout.strip()
+    gpu_raw = probes["gpu"]
     if gpu_raw:
         cols = [c.strip() for c in gpu_raw.split(",")]
         if len(cols) >= 4:
@@ -309,7 +335,7 @@ def cmd_doctor() -> int:
                 pass
 
     # Audio check
-    vol = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    vol = probes["vol"]
     audio_ok = vol.returncode == 0
     if not audio_ok:
         issues.append({
@@ -320,7 +346,7 @@ def cmd_doctor() -> int:
         })
 
     # DNS check
-    dns_ok = _run(["getent", "hosts", "cloudflare.com"], timeout=3.0).returncode == 0
+    dns_ok = probes["dns"].returncode == 0
     if not dns_ok:
         issues.append({
             "area": "network",
@@ -330,7 +356,7 @@ def cmd_doctor() -> int:
         })
 
     # Recent user journal errors (last 1h)
-    j_out = _run(["journalctl", "--user", "-p", "err..emerg", "--since", "1 hour ago", "-n", "30", "--no-pager"]).stdout
+    j_out = probes["journal"]
     log_findings = analyze_log_errors(j_out)
     for f in log_findings:
         issues.append({"area": f"journal:{f['category']}", "severity": "warning",
@@ -893,23 +919,27 @@ def cmd_display(_args: list[str]) -> int:
 
 
 def cmd_status() -> int:
-    gpu = _run([
-        "nvidia-smi",
-        "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
-        "--format=csv,noheader",
-    ]).stdout.strip()
-    mem = _run(["free", "-h"]).stdout.splitlines()
+    probes = _run_parallel({
+        "gpu": lambda: _run([
+            "nvidia-smi",
+            "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu",
+            "--format=csv,noheader",
+        ]).stdout.strip(),
+        "mem": lambda: _run(["free", "-h"]).stdout.splitlines(),
+        "disk": lambda: _run(["df", "-h", "/var/home"]).stdout.splitlines(),
+        "vol": lambda: _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).stdout.strip(),
+        "players": _mpris_players,
+    }, max_workers=5)
+    mem = probes["mem"]
     mem_line = mem[1] if len(mem) > 1 else ""
-    disk = _run(["df", "-h", "/var/home"]).stdout.splitlines()
+    disk = probes["disk"]
     disk_line = disk[1] if len(disk) > 1 else ""
-    vol = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).stdout.strip()
-    players = _mpris_players()
     summary = {
-        "gpu": gpu,
+        "gpu": probes["gpu"],
         "ram": " ".join(mem_line.split()[:4]),
         "disk_home": " ".join(disk_line.split()[:5]),
-        "volume": vol,
-        "media_players": [p.removeprefix("org.mpris.MediaPlayer2.") for p in players],
+        "volume": probes["vol"],
+        "media_players": [p.removeprefix("org.mpris.MediaPlayer2.") for p in probes["players"]],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

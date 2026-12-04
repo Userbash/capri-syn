@@ -261,6 +261,22 @@ class CapriPcSecurityAndTddTest(unittest.TestCase):
         cmd = m_run.call_args[0][0]
         self.assertEqual(cmd, ["/usr/local/bin/capri-vision", "see", "active", "--prompt", "read the error"])
 
+    def test_run_parallel_executes_probes_concurrently_and_preserves_keys(self) -> None:
+        import time as _time
+
+        def make_probe(val: str):
+            def _probe() -> str:
+                _time.sleep(0.10)
+                return val
+            return _probe
+
+        tasks = {f"k{i}": make_probe(f"v{i}") for i in range(4)}
+        t0 = _time.monotonic()
+        res = self.pc._run_parallel(tasks, max_workers=4)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(res, {"k0": "v0", "k1": "v1", "k2": "v2", "k3": "v3"})
+        self.assertLess(elapsed, 0.28, f"Expected parallel probe fan-out (<0.28s), took {elapsed:.3f}s")
+
 
 if __name__ == "__main__":
     unittest.main()

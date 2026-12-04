@@ -468,6 +468,96 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertTrue(str(captured[0].get("session_id", "")).startswith("capri-kv-"))
         self.assertIs(captured[0].get("cache_prompt"), True)
 
+    def test_resolve_multimodal_images_runs_concurrently_and_preserves_order(self) -> None:
+        import time as _time
+
+        bridge._VISION_DESC_CACHE.clear()
+
+        def slow_vision(url: str, prompt: str) -> str:
+            _time.sleep(0.15)
+            return f"desc:{url}"
+
+        payload = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Compare all three frames"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCC"}},
+                    ],
+                }
+            ]
+        }
+        t0 = _time.monotonic()
+        out, count = bridge.resolve_multimodal_images(payload, vision_fn=slow_vision)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(count, 3)
+        self.assertLess(elapsed, 0.35, f"Expected parallel vision fan-out (<0.35s), took {elapsed:.3f}s")
+        texts = [p["text"] for p in out["messages"][0]["content"][1:]]
+        self.assertEqual(
+            texts,
+            [
+                "[Visual context from vision model]: desc:data:image/png;base64,AAA",
+                "[Visual context from vision model]: desc:data:image/png;base64,BBB",
+                "[Visual context from vision model]: desc:data:image/png;base64,CCC",
+            ],
+        )
+
+    def test_cap_oversized_tool_results_is_deterministic_and_preserves_head_tail(self) -> None:
+        big = "HEAD_MARKER_" + ("x" * 9000) + "_TAIL_MARKER"
+        msgs = [
+            {"role": "system", "content": "You are Capri."},
+            {"role": "user", "content": "Check logs"},
+            {"role": "tool", "tool_call_id": "tc1", "content": big},
+            {"role": "tool", "tool_call_id": "tc2", "content": "small ok output"},
+        ]
+        out1, capped1 = bridge.cap_oversized_tool_results(msgs, max_chars=2000)
+        out2, capped2 = bridge.cap_oversized_tool_results(msgs, max_chars=2000)
+        self.assertEqual(capped1, 1)
+        self.assertEqual(capped2, 1)
+        self.assertEqual(out1[2]["content"], out2[2]["content"], "Truncation must be byte-identical for KV cache reuse")
+        self.assertLessEqual(len(out1[2]["content"]), 2100)
+        self.assertIn("HEAD_MARKER_", out1[2]["content"])
+        self.assertIn("_TAIL_MARKER", out1[2]["content"])
+        self.assertEqual(out1[3]["content"], "small ok output")
+
+    def test_trim_anchors_isolated_per_session_id(self) -> None:
+        orig_budget, orig_target = bridge.CONTEXT_BUDGET_TOKENS, bridge.CONTEXT_TRIM_TARGET
+        bridge._TRIM_ANCHORS.clear()
+        bridge.CONTEXT_BUDGET_TOKENS = 200
+        bridge.CONTEXT_TRIM_TARGET = 100
+        try:
+            msgs_a = [{"role": "system", "content": "Sys A"}] + [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"A-turn-{i} " + ("alpha " * 18)}
+                for i in range(10)
+            ]
+            msgs_b = [{"role": "system", "content": "Sys B"}] + [
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"B-turn-{i} " + ("beta " * 18)}
+                for i in range(10)
+            ]
+            t_a1, _ = bridge.trim_messages_for_context({"session_id": "sess-A", "messages": msgs_a}, budget_tokens=200)
+            anchor_a = bridge._TRIM_ANCHORS.get("sess-A")
+            self.assertIsNotNone(anchor_a)
+            # Trimming session B must not overwrite session A's KV anchor
+            bridge.trim_messages_for_context({"session_id": "sess-B", "messages": msgs_b}, budget_tokens=200)
+            self.assertEqual(bridge._TRIM_ANCHORS.get("sess-A"), anchor_a)
+            self.assertIsNotNone(bridge._TRIM_ANCHORS.get("sess-B"))
+            # Session A keeps exact same anchor on next small turn
+            msgs_a2 = msgs_a + [{"role": "user", "content": "short"}]
+            t_a2, _ = bridge.trim_messages_for_context({"session_id": "sess-A", "messages": msgs_a2}, budget_tokens=200)
+            self.assertEqual(t_a1["messages"][1], t_a2["messages"][1])
+        finally:
+            bridge.CONTEXT_BUDGET_TOKENS = orig_budget
+            bridge.CONTEXT_TRIM_TARGET = orig_target
+            bridge._TRIM_ANCHORS.clear()
+
+    def test_default_context_hysteresis_bounds_reprefill_cost(self) -> None:
+        self.assertLessEqual(bridge.CONTEXT_BUDGET_TOKENS, 12000)
+        self.assertLessEqual(bridge.CONTEXT_TRIM_TARGET, 5000)
+        self.assertGreaterEqual(bridge.CONTEXT_BUDGET_TOKENS - bridge.CONTEXT_TRIM_TARGET, 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

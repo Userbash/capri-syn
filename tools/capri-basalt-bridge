@@ -14,6 +14,7 @@ Why this exists:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import http.client
 import http.server
@@ -37,13 +38,14 @@ except ImportError:
 DEFAULT_LISTEN_HOST = os.environ.get("CAPRI_BASALT_BRIDGE_HOST", "127.0.0.1")
 DEFAULT_LISTEN_PORT = int(os.environ.get("CAPRI_BASALT_BRIDGE_PORT", "8081"))
 DEFAULT_UPSTREAM = os.environ.get("CAPRI_BASALT_UPSTREAM", "http://127.0.0.1:8080")
-# Keep voice-session conversation history compact (~16K max, trimmed in blocks down to ~10K)
+# Keep voice-session conversation history compact (~10K max, trimmed in blocks down to ~4K)
 # ON TOP of tool schemas, capped at MODEL_MAX_CONTEXT - ANSWER_HEADROOM so Basalt's 64K window
-# never overflows and KV cache stays warm across 15-20 turns.
+# never overflows, KV cache stays warm across 15-20 turns, and anchor-jump re-prefill stays fast (~2-3s).
 MODEL_MAX_CONTEXT = int(os.environ.get("CAPRI_BASALT_MAX_CONTEXT", "65536"))
 ANSWER_HEADROOM = int(os.environ.get("CAPRI_BASALT_ANSWER_HEADROOM", "10000"))
-CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "16000"))
-CONTEXT_TRIM_TARGET = int(os.environ.get("CAPRI_BASALT_TRIM_TARGET", "10000"))
+CONTEXT_BUDGET_TOKENS = int(os.environ.get("CAPRI_BASALT_CONTEXT_BUDGET", "10000"))
+CONTEXT_TRIM_TARGET = int(os.environ.get("CAPRI_BASALT_TRIM_TARGET", "4000"))
+MAX_TOOL_RESULT_CHARS = int(os.environ.get("CAPRI_BASALT_MAX_TOOL_CHARS", "6000"))
 # Override reasoning_effort for low-latency voice turns ("none" disables hidden thinking; "" preserves caller value).
 FORCE_REASONING_EFFORT = os.environ.get("CAPRI_BASALT_FORCE_REASONING", "none").strip()
 # Cap incoming HTTP request bodies at 16 MiB to protect host RAM from runaway local clients.
@@ -62,6 +64,8 @@ _SLUG_CACHE_LOCK = threading.Lock()
 _SLUG_TO_RAW: dict[str, str] = {}
 _TRIM_ANCHOR_LOCK = threading.Lock()
 _TRIM_ANCHOR: str | None = None
+_TRIM_ANCHORS: OrderedDict[str, str] = OrderedDict()
+_TRIM_ANCHORS_MAX = 32
 _TOKEN_CACHE_LOCK = threading.Lock()
 _TOKEN_CACHE: dict[str, int] = {}
 _TOKEN_CACHE_MAX = 4096
@@ -209,12 +213,77 @@ def resolve_multimodal_images(
     vision_fn: Callable[[str, str], str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Replace multimodal `image_url`/`input_image` parts with cached text descriptions so
-    text-only local Basalt receives rich visual context without base64 bloat in its 64K window."""
+    text-only local Basalt receives rich visual context without base64 bloat in its 64K window.
+
+    Uncached images are resolved concurrently via a bounded `ThreadPoolExecutor` (max 4 workers)
+    without holding `_VISION_CACHE_LOCK` across network I/O, preserving exact message/part order.
+    """
     if not _has_multimodal_images(payload):
         return payload, 0
 
     fn = vision_fn or _query_vision_backend
     msgs = payload.get("messages") or []
+
+    # Pass 1: collect unique cache misses and reuse warm cache hits under leaf lock.
+    resolved: dict[str, str] = {}
+    misses: dict[str, tuple[str, str]] = {}
+    for m in msgs:
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            continue
+        text_hints = [
+            str(p.get("text") or "").strip()
+            for p in m["content"]
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text") and p.get("text")
+        ]
+        prompt = " ".join(text_hints).strip() or "Describe this image concisely, including any visible text or UI state."
+        for p in m["content"]:
+            if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"):
+                img_url = _extract_image_url(p)
+                if not img_url:
+                    continue
+                cache_key = hashlib.sha256(f"{img_url}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
+                if cache_key in resolved or cache_key in misses:
+                    continue
+                with _VISION_CACHE_LOCK:
+                    desc = _VISION_DESC_CACHE.get(cache_key)
+                    if desc is not None:
+                        _VISION_DESC_CACHE.move_to_end(cache_key)
+                if desc is not None:
+                    resolved[cache_key] = desc
+                else:
+                    misses[cache_key] = (img_url, prompt)
+
+    def _fetch_one(item: tuple[str, tuple[str, str]]) -> tuple[str, str, bool]:
+        ck, (url, pr) = item
+        try:
+            return ck, fn(url, pr), True
+        except Exception as exc:
+            _, api_key, _, _ = _load_vision_settings()
+            err_msg = str(exc)
+            if api_key:
+                err_msg = err_msg.replace(api_key, "<REDACTED>")
+            return ck, f"[Vision error: {err_msg}]", False
+
+    # Pass 2: fan out multiple uncached vision calls in parallel; single miss runs inline.
+    if len(misses) == 1:
+        ck, desc, ok = _fetch_one(next(iter(misses.items())))
+        resolved[ck] = desc
+        if ok:
+            with _VISION_CACHE_LOCK:
+                _VISION_DESC_CACHE[ck] = desc
+                while len(_VISION_DESC_CACHE) > _VISION_DESC_CACHE_MAX:
+                    _VISION_DESC_CACHE.popitem(last=False)
+    elif len(misses) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(misses))) as pool:
+            for ck, desc, ok in pool.map(_fetch_one, misses.items()):
+                resolved[ck] = desc
+                if ok:
+                    with _VISION_CACHE_LOCK:
+                        _VISION_DESC_CACHE[ck] = desc
+                        while len(_VISION_DESC_CACHE) > _VISION_DESC_CACHE_MAX:
+                            _VISION_DESC_CACHE.popitem(last=False)
+
+    # Pass 3: reconstruct messages in exact original order.
     new_msgs: list[Any] = []
     replaced = 0
     for m in msgs:
@@ -234,24 +303,7 @@ def resolve_multimodal_images(
                 if not img_url:
                     continue
                 cache_key = hashlib.sha256(f"{img_url}|{prompt}".encode("utf-8", errors="ignore")).hexdigest()
-                with _VISION_CACHE_LOCK:
-                    desc = _VISION_DESC_CACHE.get(cache_key)
-                    if desc is not None:
-                        _VISION_DESC_CACHE.move_to_end(cache_key)
-                if desc is None:
-                    try:
-                        desc = fn(img_url, prompt)
-                    except Exception as exc:
-                        _, api_key, _, _ = _load_vision_settings()
-                        err_msg = str(exc)
-                        if api_key:
-                            err_msg = err_msg.replace(api_key, "<REDACTED>")
-                        desc = f"[Vision error: {err_msg}]"
-                    else:
-                        with _VISION_CACHE_LOCK:
-                            _VISION_DESC_CACHE[cache_key] = desc
-                            while len(_VISION_DESC_CACHE) > _VISION_DESC_CACHE_MAX:
-                                _VISION_DESC_CACHE.popitem(last=False)
+                desc = resolved.get(cache_key, "[Vision backend returned empty description]")
                 new_parts.append({"type": "text", "text": f"[Visual context from vision model]: {desc}"})
                 replaced += 1
             else:
@@ -342,6 +394,34 @@ def _msg_plain_text(msg: dict[str, Any]) -> str:
     return ""
 
 
+def cap_oversized_tool_results(
+    messages: list[dict[str, Any]],
+    max_chars: int = MAX_TOOL_RESULT_CHARS,
+) -> tuple[list[dict[str, Any]], int]:
+    """Deterministically cap oversized `role: "tool"` text outputs (head + tail) so giant logs
+    cannot bloat the 64K window while keeping identical bytes across turns for KV-cache prefix reuse.
+    """
+    if max_chars <= 0:
+        return messages, 0
+    capped = 0
+    out: list[dict[str, Any]] = []
+    head_len = int(max_chars * 0.7)
+    tail_len = max(128, max_chars - head_len - 80)
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), str):
+            txt = m["content"]
+            if len(txt) > max_chars:
+                omitted = len(txt) - head_len - tail_len
+                if omitted > 0:
+                    nm = dict(m)
+                    nm["content"] = f"{txt[:head_len]}\n[... {omitted} chars truncated for KV cache ...]\n{txt[-tail_len:]}"
+                    out.append(nm)
+                    capped += 1
+                    continue
+        out.append(m)
+    return (out, capped) if capped else (messages, 0)
+
+
 def strip_degenerate_short_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     """Break 1-2 char assistant EOS degeneration loops in quantized local LLMs.
 
@@ -413,11 +493,16 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
     sys_cost = tools_cost + _estimate_tokens(sys_msgs)
     group_costs = [_estimate_tokens(g) for g in groups]
 
-    # KV-cache-friendly hysteresis: if we already trimmed earlier and keeping from the same
-    # anchor turn still fits under `effective_budget`, keep that exact prefix so Basalt reuses KV cache.
+    # KV-cache-friendly per-session hysteresis: if we already trimmed earlier for this session
+    # and keeping from the same anchor turn still fits under `effective_budget`, keep that exact
+    # prefix so Basalt reuses KV cache without cross-session clobbering.
     global _TRIM_ANCHOR
+    sid_key = str(payload.get("session_id") or "_default")
     with _TRIM_ANCHOR_LOCK:
-        anchor = _TRIM_ANCHOR
+        if sid_key == "_default":
+            anchor = _TRIM_ANCHOR
+        else:
+            anchor = _TRIM_ANCHORS.get(sid_key)
     if anchor:
         for idx, g in enumerate(groups):
             if _group_anchor(g) == anchor:
@@ -443,8 +528,14 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
         used += cost
     kept.reverse()
     if kept:
+        new_anchor = _group_anchor(kept[0])
         with _TRIM_ANCHOR_LOCK:
-            _TRIM_ANCHOR = _group_anchor(kept[0])
+            if sid_key == "_default":
+                _TRIM_ANCHOR = new_anchor
+            _TRIM_ANCHORS[sid_key] = new_anchor
+            _TRIM_ANCHORS.move_to_end(sid_key)
+            while len(_TRIM_ANCHORS) > _TRIM_ANCHORS_MAX:
+                _TRIM_ANCHORS.popitem(last=False)
     new_conv = [m for g in kept for m in g]
     dropped = len(conv_msgs) - len(new_conv)
     if dropped <= 0:
@@ -675,6 +766,10 @@ def make_handler(
                         if img_count:
                             self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
                         if isinstance(parsed.get("messages"), list):
+                            capped_msgs, tool_capped = cap_oversized_tool_results(parsed["messages"])
+                            if tool_capped:
+                                parsed["messages"] = capped_msgs
+                                self.log_message("kv guard: capped %d oversized tool output(s)", tool_capped)
                             cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
                             if degen_dropped:
                                 parsed["messages"] = cleaned_msgs

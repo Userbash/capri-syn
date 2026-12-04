@@ -329,6 +329,115 @@ class CapriRegistryTests(unittest.TestCase):
         self.assertEqual(len(resps), 2)
         self.assertEqual(resps[0]["id"], 2, "Fast reminder_list (id=2) must finish BEFORE slow registry_refresh (id=1)")
 
+    def test_default_memory_db_in_state_dir_and_legacy_migration(self) -> None:
+        import os as _os
+        mod = self.mod
+        dp = mod.default_paths()
+        self.assertIsNotNone(dp.memory_db_path)
+        assert dp.memory_db_path is not None
+        self.assertIn(".local/state", str(dp.memory_db_path).replace("\\", "/"))
+        self.assertNotIn(".cache", str(dp.memory_db_path).replace("\\", "/"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            legacy_dir = root / "cache"
+            state_dir = root / "state"
+            legacy_paths = mod.RegistryPaths(
+                skill_dirs=[],
+                agent_dirs=[],
+                mcp_json_files=[],
+                mcp_toml_files=[],
+                mcp_descriptor_files=[],
+                db_path=legacy_dir / "registry.db",
+                memory_db_path=None,
+            )
+            mod.memory_remember(legacy_paths, "gpu.model", "NVIDIA RTX 5070 Ti 16GB", tags="hardware")
+            mod.reminder_add(legacy_paths, "Check backups", delay_s=300, now_ts=1_700_000_000.0)
+            self.assertTrue((legacy_dir / "memory.db").exists())
+
+            migrated_paths = mod.RegistryPaths(
+                skill_dirs=[],
+                agent_dirs=[],
+                mcp_json_files=[],
+                mcp_toml_files=[],
+                mcp_descriptor_files=[],
+                db_path=legacy_dir / "registry.db",
+                memory_db_path=state_dir / "memory.db",
+            )
+            recalled = mod.memory_recall(migrated_paths, "RTX")
+            self.assertEqual(len(recalled), 1)
+            self.assertEqual(recalled[0]["key"], "gpu.model")
+            rems = mod.reminder_list(migrated_paths)
+            self.assertEqual(len(rems), 1)
+            self.assertEqual(rems[0]["text"], "Check backups")
+            self.assertTrue((state_dir / "memory.db").exists())
+            self.assertEqual(_os.stat(state_dir / "memory.db").st_mode & 0o777, 0o600)
+
+    def test_russian_stem_yo_folding_and_substring_recall(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_fixture_env(Path(td))
+            mod.memory_remember(paths, "hw.gpu", "Основная видеокарта RTX 5070 Ti", tags="железо")
+            mod.memory_remember(paths, "tree.note", "Новогодняя ёлка стоит в зале", tags="дом")
+            mod.memory_remember(paths, "alert.rule", "Напоминание про резервную копию", tags="бэкап")
+
+            r_gpu = mod.memory_recall(paths, "видеокарты")
+            self.assertEqual([x["key"] for x in r_gpu], ["hw.gpu"])
+
+            r_yo = mod.memory_recall(paths, "елка")
+            self.assertEqual([x["key"] for x in r_yo], ["tree.note"])
+
+            r_rem = mod.memory_recall(paths, "напоминания")
+            self.assertEqual([x["key"] for x in r_rem], ["alert.rule"])
+
+            # Substring fallback inside key/fact
+            r_sub = mod.memory_recall(paths, "5070")
+            self.assertEqual([x["key"] for x in r_sub], ["hw.gpu"])
+
+    def test_synaps_storage_gc_dry_run_and_apply_preserves_sessions_and_memory(self) -> None:
+        import os as _os
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "spill" / "s1").mkdir(parents=True)
+            (base / "context-archives" / "a1").mkdir(parents=True)
+            (base / "sessions").mkdir(parents=True)
+            (base / "memory").mkdir(parents=True)
+
+            old_spill = base / "spill" / "s1" / "old.txt"
+            new_spill = base / "spill" / "s1" / "new.txt"
+            old_arch = base / "context-archives" / "a1" / "old.json"
+            sess_file = base / "sessions" / "active.json"
+            mem_file = base / "memory" / "project.jsonl"
+
+            for p in (old_spill, new_spill, old_arch, sess_file, mem_file):
+                p.write_text("x" * 1024, encoding="utf-8")
+
+            now = 1_800_000_000.0
+            old_ts = now - 10 * 86400.0
+            new_ts = now - 1 * 86400.0
+            _os.utime(old_spill, (old_ts, old_ts))
+            _os.utime(old_arch, (old_ts, old_ts))
+            _os.utime(new_spill, (new_ts, new_ts))
+            _os.utime(sess_file, (old_ts, old_ts))
+            _os.utime(mem_file, (old_ts, old_ts))
+
+            dry = mod.synaps_storage_gc(base, max_age_days=7.0, max_mb=50.0, apply=False, now_ts=now)
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["candidate_files"], 2)
+            self.assertEqual(dry["deleted_files"], 0)
+            self.assertTrue(old_spill.exists() and old_arch.exists())
+
+            applied = mod.synaps_storage_gc(base, max_age_days=7.0, max_mb=50.0, apply=True, now_ts=now)
+            self.assertFalse(applied["dry_run"])
+            self.assertEqual(applied["deleted_files"], 2)
+            self.assertFalse(old_spill.exists())
+            self.assertFalse(old_arch.exists())
+            self.assertTrue(new_spill.exists())
+            self.assertTrue(sess_file.exists(), "GC must NEVER touch sessions/")
+            self.assertTrue(mem_file.exists(), "GC must NEVER touch memory/")
+
 
 if __name__ == "__main__":
     unittest.main()

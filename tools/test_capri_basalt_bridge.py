@@ -665,6 +665,44 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertEqual(hr_cnt, 1)
         self.assertEqual(hr_clean[1]["content"], "Отвечаю вслух: всё работает.")
 
+    def test_inject_durable_memory_is_kv_stable_and_idempotent(self) -> None:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "memory.db"
+            # Missing DB -> silent no-op
+            base_msgs = [
+                {"role": "system", "content": "You are Capri."},
+                {"role": "user", "content": "Привет"},
+            ]
+            out_miss, cnt_miss = bridge.inject_durable_memory(base_msgs, db_path=str(db))
+            self.assertEqual(cnt_miss, 0)
+            self.assertEqual(out_miss, base_msgs)
+
+            # Populate facts out of alphabetical order
+            conn = sqlite3.connect(str(db))
+            conn.execute(
+                "CREATE TABLE facts (key TEXT PRIMARY KEY, fact TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL)"
+            )
+            conn.execute("INSERT INTO facts VALUES ('z.os', 'Bazzite Fedora 45', 'os', 100.0)")
+            conn.execute("INSERT INTO facts VALUES ('a.gpu', 'RTX 5070 Ti 16GB', 'hw', 200.0)")
+            conn.commit()
+            conn.close()
+
+            out1, cnt1 = bridge.inject_durable_memory(base_msgs, db_path=str(db))
+            out2, cnt2 = bridge.inject_durable_memory(base_msgs, db_path=str(db))
+            self.assertEqual(cnt1, 2)
+            self.assertEqual(cnt2, 2)
+            self.assertEqual(out1[0]["content"], out2[0]["content"], "Injected block must be byte-identical for KV cache")
+            # Sorted by key ASC (a.gpu before z.os)
+            self.assertLess(out1[0]["content"].index("a.gpu"), out1[0]["content"].index("z.os"))
+            # Idempotent: calling again on already-injected messages does not duplicate
+            out3, cnt3 = bridge.inject_durable_memory(out1, db_path=str(db))
+            self.assertEqual(cnt3, 0)
+            self.assertEqual(out3[0]["content"], out1[0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

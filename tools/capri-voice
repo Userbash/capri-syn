@@ -2468,6 +2468,47 @@ def strip_voice_tag(text: str) -> str:
     return inner
 
 
+PLAY_Q_MAX = 2
+_CLAUSE_SEP_RE = re.compile(r'(?:\s+[—–]\s+|;\s+|:\s+|,\s+)')
+
+
+def split_tts_clauses(text: str, max_chars: int = 115, min_chunk: int = 40) -> list[str]:
+    """Split long sentences (>max_chars) at natural clause pauses for fast O(N^2) Piper ONNX synthesis
+    without dropping or altering a single word."""
+    s = (text or '').strip()
+    if len(s) <= max_chars:
+        return [s] if s else []
+    chunks: list[str] = []
+    rest = s
+    while len(rest) > max_chars:
+        cut_pos = -1
+        for m in _CLAUSE_SEP_RE.finditer(rest):
+            end = m.end()
+            if end < min_chunk:
+                continue
+            if end <= max_chars:
+                cut_pos = end
+            elif cut_pos == -1 and end <= int(max_chars * 1.35):
+                cut_pos = end
+                break
+            else:
+                break
+        if cut_pos != -1 and len(rest) - cut_pos >= 20:
+            chunks.append(rest[:cut_pos].strip())
+            rest = rest[cut_pos:].strip()
+            continue
+        # Fallback: split at last whitespace before max_chars when no punctuation pause exists
+        ws = rest.rfind(' ', min_chunk, max_chars + 1)
+        if ws != -1 and len(rest) - ws >= 20:
+            chunks.append(rest[:ws].strip())
+            rest = rest[ws + 1:].strip()
+        else:
+            break
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
 class Voice:
     def __init__(self):
         self.lock = threading.Lock()
@@ -3471,12 +3512,15 @@ class Voice:
         text = strip_voice_tag(text)
         if not text.strip():
             return
+        chunks = split_tts_clauses(text)
         with self.cv:
             if sid in self.gate.skipped or sid in self.gate.dropped:
                 return
             if unprompted:
                 self.gate.queued.setdefault(sid, time.monotonic())
-            self.say_q.append((sid, text, now_ms(), self.hush_gen, unprompted))
+            t_now = now_ms()
+            for chunk in chunks:
+                self.say_q.append((sid, chunk, t_now, self.hush_gen, unprompted))
             self.cv.notify_all()
 
     def drop(self, sid):
@@ -3485,6 +3529,7 @@ class Voice:
             self.say_q = [q for q in self.say_q if q[0] != sid]
             self.play_q = [q for q in self.play_q if q[0] != sid]
             p = self.player if self.playing == sid else None
+            self.cv.notify_all()
         if p is not None:
             p.kill()
         log(f'drop {sid}')
@@ -3497,6 +3542,7 @@ class Voice:
             self.gate.skipped.add(sid)
             self.say_q = [q for q in self.say_q if q[0] != sid]
             self.play_q = [q for q in self.play_q if q[0] != sid]
+            self.cv.notify_all()
         self.emit(ev='say-skipped', id=sid, why=why)
         log(f'say {sid}: skipped ({why})')
 
@@ -3516,7 +3562,9 @@ class Voice:
     def _synth_loop(self):
         while True:
             with self.cv:
-                while not self.say_q:
+                # Backpressure: keep at most PLAY_Q_MAX chunks pre-synthesized ahead so rapid LLM
+                # token bursts never overload CPU/RAM or waste synthesis on barge-in.
+                while not self.say_q or len(self.play_q) >= PLAY_Q_MAX:
                     self.cv.wait()
                 sid, text, t_recv, gen, unprompted = self.say_q.pop(0)
             t = now_ms()
@@ -3565,6 +3613,7 @@ class Voice:
             while not self.play_q:
                 self.cv.wait()
             item = self.play_q.pop(0)
+            self.cv.notify_all()
             sid, text, pcm, shp, t_recv, synth, gen, unprompted = item[:8]
             emotion = item[8] if len(item) > 8 else None
             if gen != self.hush_gen:
@@ -3599,7 +3648,17 @@ class Voice:
         ev_extra = {'emotion': emotion} if emotion else {}
         self.emit(ev='say-start', id=sid, text=text, dur_ms=round(len(pcm) / TTS_RATE * 1000), step_ms=STEP_MS, shapes=shp,
                   ms={'queued_to_audio': round(t0 - t_recv), 'synth': round(synth)}, **ev_extra)
-        log(f'say {sid}: {len(text)} chars, synth {synth:.0f} ms, recv->audio {t0 - t_recv:.0f} ms, {len(pcm) / TTS_RATE:.2f} s, '
+        prev_ends = getattr(self, '_last_play_end', None)
+        if prev_ends is None:
+            prev_ends = {}
+            self._last_play_end = prev_ends
+        prev_end = prev_ends.get(sid)
+        latency_str = (
+            f'play_gap {max(0.0, t0 - prev_end):.0f} ms (queued {t0 - t_recv:.0f} ms)'
+            if prev_end is not None
+            else f'ttfa {t0 - t_recv:.0f} ms'
+        )
+        log(f'say {sid}: {len(text)} chars, synth {synth:.0f} ms, {latency_str}, {len(pcm) / TTS_RATE:.2f} s, '
             f'gate {self.gate.check_ms:.0f} ms' + (' (unprompted)' if unprompted else '') + (', trimmed to the cap' if trimmed else ''))
         # Fed from a thread (pw-play takes its input in big gulps), so a sentence stops within
         # ~0.4 s if a call starts or the screen locks under it.
@@ -3612,6 +3671,10 @@ class Voice:
             except subprocess.TimeoutExpired:
                 if why is None and (why := self.gate.now_why(unprompted)):
                     p.kill()
+        if len(prev_ends) >= 8 and sid not in prev_ends:
+            oldest_sid = min(prev_ends, key=lambda k: prev_ends[k])
+            prev_ends.pop(oldest_sid, None)
+        prev_ends[sid] = now_ms()
         if unprompted:
             self.gate.played(len(pcm) / TTS_RATE if why is None else (now_ms() - t0) / 1000)
         with self.cv:

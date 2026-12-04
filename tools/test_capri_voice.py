@@ -1247,6 +1247,72 @@ class RussianNaturalTts(unittest.TestCase):
         self.assertEqual(CV.strip_voice_tag("[voice: ]"), "")
         self.assertEqual(CV.strip_voice_tag("Обычный текст без тега."), "Обычный текст без тега.")
 
+    def test_split_tts_clauses_preserves_all_words_and_splits_long_russian_sentences(self):
+        short = "Привет, чумба! Всё работает отлично."
+        self.assertEqual(CV.split_tts_clauses(short), [short])
+
+        long_ru = (
+            "Кластер сейчас работает стабильно, все узлы отвечают быстро — "
+            "при этом KV-кэш держится на девяносто девяти процентах; "
+            "а поиск и зрение больше не блокируют основной поток."
+        )
+        chunks = CV.split_tts_clauses(long_ru, max_chars=110, min_chunk=35)
+        self.assertGreaterEqual(len(chunks), 2, "Long sentence (>110 chars) must split into fast Piper clauses")
+        self.assertTrue(all(len(c) <= 135 for c in chunks), f"Clause too long: {[len(c) for c in chunks]}")
+        # Zero word loss: joining chunks must preserve every single word in exact order
+        orig_words = long_ru.split()
+        joined_words = " ".join(chunks).split()
+        self.assertEqual(joined_words, orig_words, "Clause splitting must never drop or alter any word")
+
+    def test_play_q_backpressure_bounds_prefetch_to_play_q_max(self):
+        self.assertGreaterEqual(CV.PLAY_Q_MAX, 1)
+        self.assertLessEqual(CV.PLAY_Q_MAX, 3)
+
+        v = CV.Voice.__new__(CV.Voice)
+        v.cv = threading.Condition()
+        v.say_q = [(1, f"Фраза {i}.", 0.0, 0, False) for i in range(5)]
+        v.play_q = []
+        v.hush_gen = 0
+        v.cfg = {'voice': 'ru', 'speed': 1.0, 'flow': True, 'pace': 1.0}
+        v.last_said = (None, '', 0.0)
+        v.gate = mock.MagicMock(skipped=set(), dropped=set())
+        synth_calls = []
+
+        def fake_tts(text, *_a):
+            synth_calls.append(text)
+            return CV.np.zeros(2400, dtype=CV.np.float32)
+
+        v.tts = fake_tts
+        v.emit = lambda **_kw: None
+
+        t = threading.Thread(target=v._synth_loop, daemon=True)
+        t.start()
+        # Poll with timeout until synth fills up to PLAY_Q_MAX and blocks on backpressure
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with v.cv:
+                if len(v.play_q) >= CV.PLAY_Q_MAX:
+                    break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        with v.cv:
+            self.assertEqual(len(v.play_q), CV.PLAY_Q_MAX, "Backpressure must cap play_q at PLAY_Q_MAX")
+            self.assertEqual(len(synth_calls), CV.PLAY_Q_MAX, "Must not synthesize ahead beyond PLAY_Q_MAX")
+            # Pop one item and notify -> synth thread produces exactly 1 more
+            v.play_q.pop(0)
+            v.cv.notify_all()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with v.cv:
+                if len(synth_calls) >= CV.PLAY_Q_MAX + 1:
+                    break
+            time.sleep(0.01)
+        with v.cv:
+            self.assertEqual(len(synth_calls), CV.PLAY_Q_MAX + 1)
+            v.say_q.clear()
+            v.play_q.clear()
+            v.cv.notify_all()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

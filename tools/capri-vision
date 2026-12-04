@@ -1647,13 +1647,14 @@ def watch_burst(
 ) -> dict[str, Any]:
     count = max(2, min(6, int(frames)))
     step = max(0.3, min(5.0, float(interval_s)))
-    captured: list[bytes] = []
+    raw_imgs: list[Image.Image] = []
     eff_mode = "active" if mode == "active" else "full"
     for idx in range(count):
-        img = capture_screen_image(mode=eff_mode)
-        captured.append(_pil_to_jpeg_bytes(img, max_dim=cfg.max_dim))
+        raw_imgs.append(capture_screen_image(mode=eff_mode))
         if idx + 1 < count:
             time.sleep(step)
+    # Encode captured frames concurrently on the shared pool to keep capture pacing jitter-free.
+    captured = list(_EXECUTOR.map(lambda im: _pil_to_jpeg_bytes(im, max_dim=cfg.max_dim), raw_imgs))
 
     distinct = select_distinct_frames(captured, diff_threshold=diff_threshold)
     frame_bytes = [b for _, b in distinct]

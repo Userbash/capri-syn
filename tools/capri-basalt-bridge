@@ -22,6 +22,7 @@ import json
 import os
 import re
 import socketserver
+import sqlite3
 import sys
 import threading
 import urllib.parse
@@ -73,6 +74,18 @@ _TOKEN_CACHE_MAX = 4096
 _VISION_CACHE_LOCK = threading.Lock()
 _VISION_DESC_CACHE: OrderedDict[str, str] = OrderedDict()
 _VISION_DESC_CACHE_MAX = 128
+
+INJECT_DURABLE_MEMORY = os.environ.get("CAPRI_BASALT_INJECT_MEMORY", "1").strip().lower() not in ("0", "false", "no", "off")
+MEMORY_DB_PATH = os.path.expanduser(
+    os.environ.get("CAPRI_MEMORY_DB", os.path.join("~", ".local", "state", "synaps-avatar", "memory.db"))
+)
+MEMORY_INJECT_MAX_FACTS = max(1, min(64, int(os.environ.get("CAPRI_BASALT_MEMORY_MAX_FACTS", "16"))))
+MEMORY_INJECT_MAX_CHARS = max(256, min(8000, int(os.environ.get("CAPRI_BASALT_MEMORY_MAX_CHARS", "1800"))))
+_MEMORY_CACHE_LOCK = threading.Lock()
+_MEMORY_CACHE_SIG: tuple[int, int, int, int] | None = None
+_MEMORY_CACHE_BLOCK: str = ""
+_MEMORY_CACHE_COUNT: int = 0
+_MEMORY_HEADER = "\n\n[Durable Memory — persistent user/system facts]\n"
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
@@ -428,6 +441,96 @@ def _msg_plain_text(msg: dict[str, Any]) -> str:
     return ""
 
 
+def _memory_db_signature(db_path: str) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    wal_m, wal_s = 0, 0
+    try:
+        wst = os.stat(db_path + "-wal")
+        wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+    except OSError:
+        pass
+    return (st.st_mtime_ns, st.st_size, wal_m, wal_s)
+
+
+def load_durable_memory_block(
+    db_path: str | None = None,
+    max_facts: int = MEMORY_INJECT_MAX_FACTS,
+    max_chars: int = MEMORY_INJECT_MAX_CHARS,
+) -> tuple[str, int]:
+    """Load a KV-cache-stable block of durable facts from SQLite memory.db (cached by file mtime/size)."""
+    global _MEMORY_CACHE_SIG, _MEMORY_CACHE_BLOCK, _MEMORY_CACHE_COUNT
+    path = db_path or MEMORY_DB_PATH
+    sig = _memory_db_signature(path)
+    if sig is None:
+        return "", 0
+    use_global = db_path is None and max_facts == MEMORY_INJECT_MAX_FACTS and max_chars == MEMORY_INJECT_MAX_CHARS
+    if use_global:
+        with _MEMORY_CACHE_LOCK:
+            if _MEMORY_CACHE_SIG == sig:
+                return _MEMORY_CACHE_BLOCK, _MEMORY_CACHE_COUNT
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+        rows = conn.execute(
+            "SELECT key, fact FROM facts ORDER BY updated_at DESC LIMIT ?",
+            (max_facts,),
+        ).fetchall()
+    except Exception:
+        return "", 0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if not rows:
+        block, count = "", 0
+    else:
+        # Sort deterministically by key so unchanged facts produce byte-identical prompt prefixes for KV cache.
+        rows.sort(key=lambda r: str(r[0]))
+        lines: list[str] = []
+        used = 0
+        for key, fact in rows:
+            line = f"- {str(key).strip()}: {' '.join(str(fact).split())[:220]}"
+            if lines and used + len(line) + 1 > max_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        block = _MEMORY_HEADER + "\n".join(lines) if lines else ""
+        count = len(lines)
+    if use_global:
+        with _MEMORY_CACHE_LOCK:
+            _MEMORY_CACHE_SIG = sig
+            _MEMORY_CACHE_BLOCK = block
+            _MEMORY_CACHE_COUNT = count
+    return block, count
+
+
+def inject_durable_memory(
+    messages: list[dict[str, Any]],
+    db_path: str | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Append durable facts to the first system message (byte-stable across turns for 99.9% KV cache hit)."""
+    if not INJECT_DURABLE_MEMORY and db_path is None:
+        return messages, 0
+    block, count = load_durable_memory_block(db_path=db_path)
+    if not block or count <= 0:
+        return messages, 0
+    out = list(messages)
+    for idx, m in enumerate(out):
+        if isinstance(m, dict) and m.get("role") in ("system", "developer") and isinstance(m.get("content"), str):
+            if _MEMORY_HEADER.strip() in m["content"]:
+                return messages, 0
+            upd = dict(m)
+            upd["content"] = m["content"] + block
+            out[idx] = upd
+            return out, count
+    return messages, 0
+
+
 def cap_oversized_tool_results(
     messages: list[dict[str, Any]],
     max_chars: int = MAX_TOOL_RESULT_CHARS,
@@ -506,13 +609,11 @@ def _clean_echoed_voice_text(text: str) -> tuple[str, bool]:
         rest = stripped[m_pref.end():].strip()
         if rest and not rest.endswith("]"):
             return rest, True
-    # Case 2: Model wrapped its own reply inside `[voice: Actual reply]`
+    # Case 2: Model wrapped its own reply inside `[voice: Actual reply]` (or empty `[voice: ]` stub)
     inner = _VOICE_TAG_RE.sub("", stripped, count=1).strip()
     if inner.endswith("]"):
         inner = inner[:-1].strip()
-    if inner and inner != stripped:
-        return inner, True
-    return stripped, changed
+    return inner, True
 
 
 def strip_echoed_voice_tags(
@@ -954,6 +1055,10 @@ def make_handler(
                                     "anti-degeneration guard: stripped %d broken short assistant turns and rotated KV slot",
                                     degen_dropped,
                                 )
+                            if parsed.get("cache_prompt") is not False:
+                                mem_msgs, mem_count = inject_durable_memory(parsed["messages"])
+                                if mem_count:
+                                    parsed["messages"] = mem_msgs
                         parsed, dropped = trim_messages_for_context(parsed)
                         if dropped:
                             self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)

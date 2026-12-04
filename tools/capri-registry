@@ -49,6 +49,7 @@ class RegistryPaths:
     mcp_toml_files: list[Path]
     mcp_descriptor_files: list[Path]
     db_path: Path
+    memory_db_path: Path | None = None
 
 
 def default_paths() -> RegistryPaths:
@@ -84,6 +85,11 @@ def default_paths() -> RegistryPaths:
         db_path=Path(
             os.path.expanduser(
                 os.environ.get("CAPRI_REGISTRY_DB", str(home / ".cache" / "synaps-avatar" / "registry.db"))
+            )
+        ),
+        memory_db_path=Path(
+            os.path.expanduser(
+                os.environ.get("CAPRI_MEMORY_DB", str(home / ".local" / "state" / "synaps-avatar" / "memory.db"))
             )
         ),
     )
@@ -403,12 +409,47 @@ def refresh_registry(paths: RegistryPaths, force: bool = True) -> dict[str, Any]
         conn.close()
 
 
+_CYRILLIC_RE = re.compile(r"^[а-яё]+$", re.IGNORECASE)
+_RU_SUFFIXES = (
+    "иями", "ями", "ами", "ого", "его", "ому", "ему", "ыми", "ими",
+    "иях", "ях", "ах", "ов", "ев", "ей", "ий", "ый", "ой", "ая", "яя",
+    "ое", "ее", "ые", "ие", "ую", "юю", "ом", "ем", "им", "ым", "ию",
+    "ия", "ии", "ие", "а", "я", "о", "е", "у", "ю", "ы", "и", "ь",
+)
+
+
+def _expand_search_tokens(raw: str, max_tokens: int = 18) -> list[str]:
+    """Extract RU/EN search tokens with `ё -> е` folding and lightweight Russian stem prefixes."""
+    base_tokens = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_-]+", raw, flags=re.UNICODE) if len(t) >= 2]
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        key = tok.lower()
+        if len(key) >= 2 and key not in seen and len(out) < max_tokens:
+            seen.add(key)
+            out.append(tok)
+
+    for tok in base_tokens[:12]:
+        _add(tok)
+        low = tok.lower()
+        folded = low.replace("ё", "е")
+        if folded != low:
+            _add(folded)
+        if _CYRILLIC_RE.match(folded) and len(folded) >= 5:
+            for suf in _RU_SUFFIXES:
+                if folded.endswith(suf) and len(folded) - len(suf) >= 4:
+                    _add(folded[: -len(suf)])
+                    break
+    return out
+
+
 def _sanitize_fts_query(raw: str) -> str:
-    tokens = re.findall(r"[\w-]+", raw, flags=re.UNICODE)
+    tokens = _expand_search_tokens(raw)
     if not tokens:
         return ""
     # Prefix-match each token with OR fallback for high recall on Russian/English terms.
-    return " OR ".join(f'"{t}"*' for t in tokens[:12])
+    return " OR ".join(f'"{t}"*' for t in tokens)
 
 
 def search_registry(
@@ -562,11 +603,47 @@ def register_mcp_server(
 # ---------------------------------------------------------------------------
 
 def _memory_db_path(paths: RegistryPaths) -> Path:
+    if paths.memory_db_path is not None:
+        return paths.memory_db_path
     return paths.db_path.parent / "memory.db"
+
+
+def _maybe_migrate_legacy_memory_db(paths: RegistryPaths, target: Path) -> None:
+    """Safely migrate legacy `~/.cache/synaps-avatar/memory.db` to `~/.local/state/synaps-avatar/memory.db`."""
+    if paths.memory_db_path is None or target.exists():
+        return
+    legacy = paths.db_path.parent / "memory.db"
+    try:
+        if not legacy.exists() or legacy.resolve() == target.resolve():
+            return
+    except OSError:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".migrate.tmp")
+    src = sqlite3.connect(str(legacy), timeout=5.0)
+    dst = sqlite3.connect(str(tmp), timeout=5.0)
+    try:
+        src.backup(dst)
+    except Exception:
+        dst.close()
+        src.close()
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    dst.close()
+    src.close()
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, target)
 
 
 def _open_memory_db(paths: RegistryPaths) -> sqlite3.Connection:
     mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
     mem_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(mem_path), timeout=5.0)
     try:
@@ -636,10 +713,12 @@ def memory_remember(paths: RegistryPaths, key: str, fact: str, tags: str = "") -
 
 
 def memory_recall(paths: RegistryPaths, query: str, limit: int = 10) -> list[dict[str, Any]]:
-    """Retrieve durable user facts ranked by SQLite FTS5 BM25 (supports RU + EN)."""
+    """Retrieve durable user facts ranked by SQLite FTS5 BM25 + Russian stem/substring fallback."""
     q = query.strip()
     lim = max(1, min(int(limit), 50))
-    if not _memory_db_path(paths).exists():
+    mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
+    if not mem_path.exists():
         return []
     conn = _open_memory_db(paths)
     try:
@@ -649,10 +728,10 @@ def memory_recall(paths: RegistryPaths, query: str, limit: int = 10) -> list[dic
                 (lim,),
             ).fetchall()
         else:
-            tokens = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", q) if len(t) >= 2]
+            tokens = _expand_search_tokens(q)
             if not tokens:
                 return []
-            fts_q = " OR ".join(f'"{t}"*' for t in tokens[:12])
+            fts_q = " OR ".join(f'"{t}"*' for t in tokens)
             rows = conn.execute(
                 """
                 SELECT f.key, f.fact, f.tags, f.updated_at, bm25(facts_fts) AS score
@@ -664,6 +743,23 @@ def memory_recall(paths: RegistryPaths, query: str, limit: int = 10) -> list[dic
                 """,
                 (fts_q, lim),
             ).fetchall()
+            if len(rows) < lim:
+                seen_keys = {str(r[0]) for r in rows}
+                # Substring fallback catches inflected stems and partial key/path matches.
+                like_terms = [t.lower() for t in tokens[:8]]
+                all_rows = conn.execute(
+                    "SELECT key, fact, tags, updated_at FROM facts ORDER BY updated_at DESC LIMIT 500"
+                ).fetchall()
+                for r in all_rows:
+                    if len(rows) >= lim:
+                        break
+                    k = str(r[0])
+                    if k in seen_keys:
+                        continue
+                    hay = f"{r[0]} {r[1]} {r[2]}".lower().replace("ё", "е")
+                    if any(term in hay for term in like_terms):
+                        seen_keys.add(k)
+                        rows.append((r[0], r[1], r[2], r[3], 0.0))
         return [
             {"key": r[0], "fact": r[1], "tags": r[2], "updated_at": r[3], "score": round(float(r[4]), 4)}
             for r in rows
@@ -675,7 +771,9 @@ def memory_recall(paths: RegistryPaths, query: str, limit: int = 10) -> list[dic
 def memory_forget(paths: RegistryPaths, key: str) -> dict[str, Any]:
     """Delete a durable fact by exact key from SQLite FTS5 memory."""
     clean_key = re.sub(r"[^A-Za-z0-9._:-]+", "_", key.strip())[:80]
-    if not clean_key or not _memory_db_path(paths).exists():
+    mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
+    if not clean_key or not mem_path.exists():
         return {"ok": True, "key": clean_key, "deleted": False}
     conn = _open_memory_db(paths)
     try:
@@ -727,7 +825,9 @@ def reminder_add(
 
 def reminder_list(paths: RegistryPaths, include_fired: bool = False, limit: int = 50) -> list[dict[str, Any]]:
     """List pending (or all) scheduled reminders ordered by due timestamp."""
-    if not _memory_db_path(paths).exists():
+    mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
+    if not mem_path.exists():
         return []
     lim = max(1, min(int(limit), 200))
     conn = _open_memory_db(paths)
@@ -759,7 +859,9 @@ def reminder_list(paths: RegistryPaths, include_fired: bool = False, limit: int 
 
 def reminder_cancel(paths: RegistryPaths, reminder_id: int) -> dict[str, Any]:
     """Delete a scheduled reminder by ID."""
-    if not _memory_db_path(paths).exists():
+    mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
+    if not mem_path.exists():
         return {"ok": True, "id": int(reminder_id), "deleted": False}
     conn = _open_memory_db(paths)
     try:
@@ -772,7 +874,9 @@ def reminder_cancel(paths: RegistryPaths, reminder_id: int) -> dict[str, Any]:
 
 def reminder_pop_due(paths: RegistryPaths, now_ts: float | None = None) -> list[dict[str, Any]]:
     """Atomically mark due reminders as fired and return them so each fires at most once."""
-    if not _memory_db_path(paths).exists():
+    mem_path = _memory_db_path(paths)
+    _maybe_migrate_legacy_memory_db(paths, mem_path)
+    if not mem_path.exists():
         return []
     now = float(now_ts) if now_ts is not None else time.time()
     conn = _open_memory_db(paths)
@@ -792,6 +896,91 @@ def reminder_pop_due(paths: RegistryPaths, now_ts: float | None = None) -> list[
         raise
     finally:
         conn.close()
+
+
+def synaps_storage_gc(
+    synaps_dir: Path | None = None,
+    max_age_days: float = 7.0,
+    max_mb: float = 50.0,
+    apply: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Prune stale `spill/` and `context-archives/` files without touching active `sessions/` or `memory/`."""
+    base = synaps_dir or Path(
+        os.path.expanduser(os.environ.get("SYNAPS_HOME", str(Path.home() / ".synaps-cli")))
+    )
+    now = float(now_ts) if now_ts is not None else time.time()
+    cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+    max_bytes = max(1, int(float(max_mb) * 1024 * 1024))
+    target_bytes = int(max_bytes * 0.8)
+
+    files: list[tuple[float, int, Path]] = []
+    for sub_name in ("spill", "context-archives"):
+        sub = base / sub_name
+        if not sub.is_dir():
+            continue
+        for root, _, filenames in os.walk(sub):
+            for fn in filenames:
+                fp = Path(root) / fn
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                files.append((st.st_mtime, st.st_size, fp))
+
+    files.sort(key=lambda item: item[0])
+    total_before = sum(sz for _, sz, _ in files)
+    to_delete: list[tuple[float, int, Path]] = []
+    remaining: list[tuple[float, int, Path]] = []
+
+    for item in files:
+        mtime, _, _ = item
+        if mtime < cutoff:
+            to_delete.append(item)
+        else:
+            remaining.append(item)
+
+    rem_bytes = sum(sz for _, sz, _ in remaining)
+    if rem_bytes > max_bytes:
+        for item in remaining:
+            if rem_bytes <= target_bytes:
+                break
+            to_delete.append(item)
+            rem_bytes -= item[1]
+
+    reclaimed = 0 if apply else sum(sz for _, sz, _ in to_delete)
+    deleted_count = 0
+    if apply:
+        for _, sz, fp in to_delete:
+            try:
+                fp.unlink()
+                deleted_count += 1
+                reclaimed += sz
+            except OSError:
+                pass
+        for sub_name in ("spill", "context-archives"):
+            sub = base / sub_name
+            if not sub.is_dir():
+                continue
+            for root, _, _ in os.walk(sub, topdown=False):
+                rp = Path(root)
+                if rp == sub:
+                    continue
+                try:
+                    rp.rmdir()
+                except OSError:
+                    pass
+
+    return {
+        "ok": True,
+        "dry_run": not apply,
+        "synaps_dir": str(base),
+        "scanned_files": len(files),
+        "total_bytes_before": total_before,
+        "candidate_files": len(to_delete),
+        "deleted_files": deleted_count if apply else 0,
+        "reclaimed_bytes": reclaimed,
+    }
 
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -923,6 +1112,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "memory_gc",
+        "description": "Inspect or prune stale Synaps spill/ and context-archives/ files (dry_run by default; never touches sessions or memory).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_age_days": {"type": "number", "minimum": 0, "default": 7.0},
+                "max_mb": {"type": "number", "minimum": 1, "default": 50.0},
+                "apply": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -986,6 +1188,12 @@ def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) 
                 out = {"ok": True, "count": len(res), "reminders": res}
             elif name == "reminder_cancel":
                 out = reminder_cancel(p, int(args.get("id", 0)))
+            elif name == "memory_gc":
+                out = synaps_storage_gc(
+                    max_age_days=float(args.get("max_age_days", 7.0)),
+                    max_mb=float(args.get("max_mb", 50.0)),
+                    apply=bool(args.get("apply", False)),
+                )
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
             return {
@@ -1090,6 +1298,11 @@ def main(argv: list[str] | None = None) -> int:
     p_fgt = sub.add_parser("forget", help="Delete a durable fact by key")
     p_fgt.add_argument("key")
 
+    p_gc = sub.add_parser("gc", help="Prune stale Synaps spill/ and context-archives/ files (dry-run by default)")
+    p_gc.add_argument("--max-age-days", type=float, default=7.0)
+    p_gc.add_argument("--max-mb", type=float, default=50.0)
+    p_gc.add_argument("--apply", action="store_true")
+
     args = ap.parse_args(argv)
     if args.cmd == "mcp":
         return run_mcp_stdio()
@@ -1128,6 +1341,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "forget":
         res = memory_forget(paths, args.key)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "gc":
+        res = synaps_storage_gc(max_age_days=args.max_age_days, max_mb=args.max_mb, apply=args.apply)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
     return 2

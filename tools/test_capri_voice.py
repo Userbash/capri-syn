@@ -1058,6 +1058,62 @@ class RussianNaturalTts(unittest.TestCase):
         self.assertGreater(float(CV.np.max(CV.np.abs(sfx))), 0.05)
         self.assertLessEqual(float(CV.np.max(CV.np.abs(sfx))), 0.3)
 
+    def test_normalize_ru_tts_text_handles_units_percents_versions_and_decimals(self):
+        out_pct = CV.normalize_ru_tts_text("Загрузка 92% и 1% и 5%")
+        self.assertIn("девяносто два процента", out_pct)
+        self.assertIn("один процент", out_pct)
+        self.assertIn("пять процентов", out_pct)
+
+        out_units = CV.normalize_ru_tts_text("Память 16 ГБ, экран 60 Hz, задержка 350 ms, темпа 72°C")
+        self.assertIn("шестнадцать гигабайт", out_units)
+        self.assertIn("шестьдесят герц", out_units)
+        self.assertIn("триста пятьдесят миллисекунд", out_units)
+        self.assertIn("семьдесят два градуса", out_units)
+
+        out_ver = CV.normalize_ru_tts_text("Вышла v0.6.0 с точностью 3.5")
+        self.assertIn("версия ноль точка шесть точка ноль", out_ver)
+        self.assertIn("три точка пять", out_ver)
+
+    def test_extract_emotion_tags_strips_known_tags_and_preserves_other_brackets(self):
+        txt, emo, mult = CV.extract_emotion_tags("[smirk] Ну что, погнали! [watch] ок")
+        self.assertEqual(emo, "smirk")
+        self.assertNotIn("[smirk]", txt)
+        self.assertIn("[watch]", txt)
+        self.assertGreater(mult, 0.85)
+        self.assertLess(mult, 1.15)
+
+        txt2, emo2, mult2 = CV.extract_emotion_tags("Обычный текст без тегов")
+        self.assertEqual(txt2, "Обычный текст без тегов")
+        self.assertIsNone(emo2)
+        self.assertEqual(mult2, 1.0)
+
+    def test_resample_f32_uses_soxr_and_preserves_dtype(self):
+        t = CV.np.arange(4800, dtype=CV.np.float32) / 48000.0
+        sig = (0.5 * CV.np.sin(2.0 * CV.np.pi * 440.0 * t)).astype(CV.np.float32)
+        same = CV._resample_f32(sig, 48000, 48000)
+        self.assertEqual(len(same), len(sig))
+        down = CV._resample_f32(sig, 48000, 24000)
+        self.assertEqual(down.dtype, CV.np.float32)
+        self.assertAlmostEqual(len(down), 2400, delta=4)
+        self.assertFalse(CV.np.isnan(down).any())
+
+    def test_filler_bank_caches_and_bounds_entries(self):
+        t = CV.Tts.__new__(CV.Tts)
+        t._filler_cache = {}
+        calls = []
+
+        def fake_synth(phrase, **_kw):
+            calls.append(phrase)
+            return CV.np.ones(2400, dtype=CV.np.float32) * 0.1
+
+        with mock.patch.object(CV.Tts, '__call__', side_effect=fake_synth):
+            p1, txt1 = t.get_filler(0)
+            p2, txt2 = t.get_filler(0)
+        self.assertEqual(txt1, txt2)
+        self.assertEqual(len(p1), 2400)
+        self.assertEqual(len(p2), 2400)
+        self.assertEqual(len(calls), 1, "Second filler call must hit RAM cache with 0 ms synth")
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

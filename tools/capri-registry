@@ -139,20 +139,15 @@ def _compute_fingerprint(paths: RegistryPaths) -> str:
     return h.hexdigest()
 
 
-def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
-    """Scan local skill directories, agent definitions, and MCP configs dynamically."""
-    items: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
-
-    # 1. Skills (*/SKILL.md)
-    for root in paths.skill_dirs:
+def _discover_skills(skill_dirs: list[Path], seen: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Scan configured skill directories for `*/SKILL.md` manifests."""
+    out: list[dict[str, Any]] = []
+    for root in skill_dirs:
         if not root.is_dir():
             continue
         for entry in sorted(root.iterdir()):
-            if not entry.is_dir():
-                continue
             skill_md = entry / "SKILL.md"
-            if not skill_md.is_file():
+            if not entry.is_dir() or not skill_md.is_file():
                 continue
             try:
                 raw = skill_md.read_text(encoding="utf-8", errors="replace")
@@ -161,10 +156,10 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
             meta, body = _parse_frontmatter(raw)
             name = meta.get("name") or entry.name
             desc = meta.get("description") or (body.strip().splitlines()[0] if body.strip() else "")
-            if ("skill", name) in seen_keys:
+            if ("skill", name) in seen:
                 continue
-            seen_keys.add(("skill", name))
-            items.append({
+            seen.add(("skill", name))
+            out.append({
                 "kind": "skill",
                 "name": name,
                 "source": str(root),
@@ -173,18 +168,20 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
                 "status": "ok" if desc else "warn_no_description",
                 "meta": {"dir": entry.name},
             })
+    return out
 
-    # 2. Agents (*.toml, *.md)
-    for root in paths.agent_dirs:
+
+def _discover_agents(agent_dirs: list[Path], seen: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Scan configured agent directories for `.toml` and `.md` agent definitions."""
+    out: list[dict[str, Any]] = []
+    for root in agent_dirs:
         if not root.is_dir():
             continue
         for entry in sorted(root.iterdir()):
             if not entry.is_file() or entry.suffix.lower() not in (".toml", ".md"):
                 continue
-            name = entry.stem
-            desc = ""
+            name, desc, status = entry.stem, "", "ok"
             extra: dict[str, Any] = {}
-            status = "ok"
             try:
                 if entry.suffix.lower() == ".toml":
                     data = tomllib.loads(entry.read_text(encoding="utf-8", errors="replace"))
@@ -198,10 +195,10 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
                     desc = meta.get("description") or (body.strip().splitlines()[0] if body.strip() else "")
             except Exception as exc:
                 status = f"parse_error: {exc}"
-            if ("agent", name) in seen_keys:
+            if ("agent", name) in seen:
                 continue
-            seen_keys.add(("agent", name))
-            items.append({
+            seen.add(("agent", name))
+            out.append({
                 "kind": "agent",
                 "name": name,
                 "source": str(root),
@@ -210,63 +207,60 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
                 "status": status,
                 "meta": extra,
             })
+    return out
 
-    # 3. MCP servers from JSON configs (e.g. ~/.synaps-cli/mcp.json) — NEVER index `env` values!
-    for jf in paths.mcp_json_files:
+
+def _discover_mcp_configs(
+    json_files: list[Path],
+    toml_files: list[Path],
+    seen: set[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Discover MCP servers from JSON and TOML configs; strictly ignores `env` values to avoid secret indexing."""
+    out: list[dict[str, Any]] = []
+
+    def _collect(cfg_file: Path, servers: Any) -> None:
+        if not isinstance(servers, dict):
+            return
+        for srv_name, cfg in sorted(servers.items()):
+            if not isinstance(cfg, dict) or ("mcp", srv_name) in seen:
+                continue
+            seen.add(("mcp", srv_name))
+            cmd = str(cfg.get("command") or "")
+            ok = _command_exists(cmd)
+            out.append({
+                "kind": "mcp",
+                "name": srv_name,
+                "source": str(cfg_file),
+                "summary": f"MCP server command={Path(cmd).name if cmd else 'none'}",
+                "path": str(cfg_file.resolve()),
+                "status": "ok" if ok else f"missing_command:{cmd}",
+                "meta": {"command": cmd, "arg_count": len(cfg.get("args") or [])},
+            })
+
+    for jf in json_files:
         if not jf.is_file():
             continue
         try:
             data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        servers = data.get("mcpServers") or data.get("mcp_servers") or {}
-        if not isinstance(servers, dict):
-            continue
-        for srv_name, cfg in sorted(servers.items()):
-            if not isinstance(cfg, dict) or ("mcp", srv_name) in seen_keys:
-                continue
-            seen_keys.add(("mcp", srv_name))
-            cmd = str(cfg.get("command") or "")
-            ok = _command_exists(cmd)
-            items.append({
-                "kind": "mcp",
-                "name": srv_name,
-                "source": str(jf),
-                "summary": f"MCP server command={Path(cmd).name if cmd else 'none'}",
-                "path": str(jf.resolve()),
-                "status": "ok" if ok else f"missing_command:{cmd}",
-                "meta": {"command": cmd, "arg_count": len(cfg.get("args") or [])},
-            })
+        _collect(jf, data.get("mcpServers") or data.get("mcp_servers"))
 
-    # 4. MCP servers from TOML configs (e.g. ~/.codex/config.toml)
-    for tf in paths.mcp_toml_files:
+    for tf in toml_files:
         if not tf.is_file():
             continue
         try:
             data = tomllib.loads(tf.read_text(encoding="utf-8", errors="replace"))
         except Exception:
             continue
-        servers = data.get("mcp_servers") or {}
-        if not isinstance(servers, dict):
-            continue
-        for srv_name, cfg in sorted(servers.items()):
-            if not isinstance(cfg, dict) or ("mcp", srv_name) in seen_keys:
-                continue
-            seen_keys.add(("mcp", srv_name))
-            cmd = str(cfg.get("command") or "")
-            ok = _command_exists(cmd)
-            items.append({
-                "kind": "mcp",
-                "name": srv_name,
-                "source": str(tf),
-                "summary": f"MCP server command={Path(cmd).name if cmd else 'none'}",
-                "path": str(tf.resolve()),
-                "status": "ok" if ok else f"missing_command:{cmd}",
-                "meta": {"command": cmd, "arg_count": len(cfg.get("args") or [])},
-            })
+        _collect(tf, data.get("mcp_servers"))
+    return out
 
-    # 5. Cached MCP tool descriptors (e.g. ~/.synaps-cli/mcp-descriptors.json)
-    for df in paths.mcp_descriptor_files:
+
+def _discover_mcp_descriptors(desc_files: list[Path], seen: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    """Index cached MCP tool descriptors so Capri can search individual tools via BM25."""
+    out: list[dict[str, Any]] = []
+    for df in desc_files:
         if not df.is_file():
             continue
         try:
@@ -284,10 +278,10 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
                 if not isinstance(t, dict) or not isinstance(t.get("name"), str):
                     continue
                 full_name = f"{srv_name}:{t['name']}"
-                if ("mcp_tool", full_name) in seen_keys:
+                if ("mcp_tool", full_name) in seen:
                     continue
-                seen_keys.add(("mcp_tool", full_name))
-                items.append({
+                seen.add(("mcp_tool", full_name))
+                out.append({
                     "kind": "mcp_tool",
                     "name": full_name,
                     "source": srv_name,
@@ -296,7 +290,17 @@ def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
                     "status": "ok",
                     "meta": {"server": srv_name, "tool": t["name"]},
                 })
+    return out
 
+
+def discover_all(paths: RegistryPaths) -> list[dict[str, Any]]:
+    """Scan local skill directories, agent definitions, MCP configs, and tool descriptors dynamically."""
+    seen: set[tuple[str, str]] = set()
+    items: list[dict[str, Any]] = []
+    items.extend(_discover_skills(paths.skill_dirs, seen))
+    items.extend(_discover_agents(paths.agent_dirs, seen))
+    items.extend(_discover_mcp_configs(paths.mcp_json_files, paths.mcp_toml_files, seen))
+    items.extend(_discover_mcp_descriptors(paths.mcp_descriptor_files, seen))
     return items
 
 

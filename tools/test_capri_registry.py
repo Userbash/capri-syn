@@ -177,6 +177,44 @@ class CapriRegistryTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["results"][0]["name"], "postgres-tuning")
 
+    def test_static_typing_security_and_english_comments_gate(self) -> None:
+        """Enforce strict return annotations, zero bare excepts, zero dangerous calls,
+        and English-only comments across all modern Capri Python tools."""
+        import ast
+        import re
+
+        tools_dir = Path(__file__).resolve().parent
+        checked = [
+            tools_dir / "capri-vision",
+            tools_dir / "capri-vision-stream",
+            tools_dir / "capri-registry",
+            tools_dir / "capri-basalt-bridge",
+            tools_dir / "capri-pc",
+        ]
+        for p in checked:
+            src = p.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef):
+                    self.assertIsNotNone(node.returns, f"{p.name}:{node.lineno} {node.name}() missing return type")
+                elif isinstance(node, ast.ExceptHandler):
+                    self.assertIsNotNone(node.type, f"{p.name}:{node.lineno} bare except: forbidden")
+                elif isinstance(node, ast.Call):
+                    fn = node.func.id if isinstance(node.func, ast.Name) else (
+                        node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                    )
+                    self.assertNotIn(fn, ("eval", "exec", "system", "popen"), f"{p.name}:{node.lineno} unsafe {fn}()")
+                    for kw in node.keywords:
+                        if kw.arg == "shell" and isinstance(kw.value, ast.Constant):
+                            self.assertNotEqual(kw.value.value, True, f"{p.name}:{node.lineno} shell=True forbidden")
+            for idx, line in enumerate(src.splitlines(), 1):
+                if "#" in line:
+                    comment = line.split("#", 1)[1]
+                    self.assertIsNone(
+                        re.search(r"[А-Яа-яЁё]", comment),
+                        f"{p.name}:{idx} non-English comment: {comment[:40]}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

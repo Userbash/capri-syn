@@ -136,11 +136,12 @@ def run_portal_stream(max_fps: int = 60, ring_path: Path | None = None, token_pa
     def _req_path(tok: str) -> str:
         return f"/org/freedesktop/portal/desktop/request/{sender}/{tok}"
 
-    def _call_portal(method_fn, *args, tok: str) -> tuple[int, dict[str, Any]]:
+    def _call_portal(method_fn: Any, *args: Any, tok: str) -> tuple[int, dict[str, Any]]:
+        """Invoke an async XDG Desktop Portal method and wait synchronously for its Response signal."""
         result: dict[str, Any] = {}
         inner = GLib.MainLoop()
 
-        def _on_resp(code, results):
+        def _on_resp(code: Any, results: dict[str, Any]) -> None:
             result["code"] = int(code)
             result["results"] = results
             inner.quit()
@@ -206,7 +207,8 @@ def run_portal_stream(max_fps: int = 60, ring_path: Path | None = None, token_pa
     sink = pipeline.get_by_name("sink")
     state["pipeline"] = pipeline
 
-    def _on_sample(appsink):
+    def _on_sample(appsink: Any) -> Any:
+        """GStreamer appsink callback: atomically publish the latest RGB frame into tmpfs ring slot."""
         sample = appsink.emit("pull-sample")
         if sample is None:
             return Gst.FlowReturn.OK
@@ -228,7 +230,7 @@ def run_portal_stream(max_fps: int = 60, ring_path: Path | None = None, token_pa
     sys.stderr.write(f"[capri-vision-stream] streaming PipeWire node {node_id} -> {target_ring} (max {max_fps} fps)\n")
     sys.stderr.flush()
 
-    def _stop(*_a):
+    def _stop(*_a: Any) -> None:
         loop.quit()
 
     signal.signal(signal.SIGINT, _stop)

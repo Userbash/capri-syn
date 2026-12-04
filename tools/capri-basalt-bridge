@@ -515,7 +515,18 @@ def read_request_body(rfile: Any, headers: Any, max_bytes: int = MAX_BODY_BYTES)
     return rfile.read(length) if length > 0 else b""
 
 
-def make_handler(upstream: str, max_body_bytes: int = MAX_BODY_BYTES):
+def make_handler(
+    upstream: str,
+    max_body_bytes: int = MAX_BODY_BYTES,
+) -> type[http.server.BaseHTTPRequestHandler]:
+    """Create a thread-safe HTTP handler class bound to `upstream` with bounded request body size.
+
+    Locking invariant (deadlock-free by construction):
+    - `_VISION_CACHE_LOCK`, `_TOKEN_CACHE_LOCK`, `_SLUG_CACHE_LOCK`, and `_TRIM_ANCHOR_LOCK`
+      are leaf locks held strictly for in-memory dict lookups/updates (never across network I/O).
+    - `INFERENCE_LOCK` serializes local Basalt requests (`parallel=1`) and is acquired ONLY
+      after multimodal vision resolution and context trimming finish.
+    """
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 

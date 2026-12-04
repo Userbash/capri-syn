@@ -1258,12 +1258,15 @@ def build_vision_request(
     content = [{"type": "text", "text": prompt}]
     for u in data_urls:
         content.append({"type": "image_url", "image_url": {"url": u, "detail": eff_detail}})
-    return f"{cfg.base_url}/chat/completions", {
+    payload: dict[str, Any] = {
         "model": cfg.model,
         "messages": [{"role": "user", "content": content}],
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if cfg.api_key == "local-basalt":
+        payload["cache_prompt"] = False
+    return f"{cfg.base_url}/chat/completions", payload
 
 
 def extract_response_text(body: dict[str, Any]) -> str:
@@ -1299,7 +1302,7 @@ def analyze_images(
     prompt: str = DEFAULT_SCREEN_PROMPT,
     detail: str | None = None,
     max_dim: int | None = None,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
 ) -> dict[str, Any]:
     """Optimize one or more raw image byte buffers and query the configured Vision API."""
     if not cfg.configured:

@@ -493,6 +493,9 @@ class CapriVisionTests(unittest.TestCase):
         )
         _, payload = self.mod.build_vision_request(cfg, ["data:image/jpeg;base64,AA=="], "Describe")
         self.assertGreaterEqual(int(payload.get("max_tokens", 0)), 1024)
+        self.assertIs(payload.get("cache_prompt"), False)
+        import inspect as _inspect
+        self.assertGreaterEqual(int(_inspect.signature(self.mod.analyze_images).parameters["max_tokens"].default), 1024)
 
         # Even when dimensions are <= max_dim, non-40px height (692) snaps cleanly to 40px multiple (680)
         img = Image.new("RGB", (1280, 692), (10, 20, 30))

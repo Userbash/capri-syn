@@ -62,6 +62,7 @@ except Exception:
 INFERENCE_LOCK = threading.Lock()
 _SLUG_CACHE_LOCK = threading.Lock()
 _SLUG_TO_RAW: dict[str, str] = {}
+_UPSTREAM_VISION_SUPPORTED: bool = False
 _TRIM_ANCHOR_LOCK = threading.Lock()
 _TRIM_ANCHOR: str | None = None
 _TRIM_ANCHORS: OrderedDict[str, str] = OrderedDict()
@@ -331,11 +332,13 @@ def slugify_model_id(raw_id: str) -> str:
 
 
 def rewrite_models_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Rewrite `/v1/models` entries to Synaps-safe slugs and refresh the mapping cache."""
+    """Rewrite `/v1/models` entries to Synaps-safe slugs, refresh mapping cache, and detect native vision."""
     mapping: dict[str, str] = {}
     out = dict(payload)
+    vision_detected = False
 
     def _rewrite_list(items: list[Any]) -> list[Any]:
+        nonlocal vision_detected
         result = []
         for item in items:
             if isinstance(item, dict) and isinstance(item.get("id"), str):
@@ -343,6 +346,11 @@ def rewrite_models_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 slug = slugify_model_id(raw_id)
                 mapping[slug] = raw_id
                 mapping[raw_id] = raw_id
+                arch = item.get("architecture")
+                if isinstance(arch, dict):
+                    mods = arch.get("input_modalities")
+                    if isinstance(mods, list) and any(str(m).lower() == "image" for m in mods):
+                        vision_detected = True
                 copy = dict(item)
                 copy["id"] = slug
                 copy["basalt_raw_id"] = raw_id
@@ -357,10 +365,36 @@ def rewrite_models_payload(payload: dict[str, Any]) -> dict[str, Any]:
         out["models"] = _rewrite_list(payload["models"])
 
     if mapping:
+        global _UPSTREAM_VISION_SUPPORTED
         with _SLUG_CACHE_LOCK:
             _SLUG_TO_RAW.clear()
             _SLUG_TO_RAW.update(mapping)
+            _UPSTREAM_VISION_SUPPORTED = vision_detected
     return out
+
+
+def upstream_supports_native_vision(upstream: str | None = None) -> bool:
+    """Return True if the active Basalt upstream model natively accepts image inputs (e.g. Inkling 2 Mini)."""
+    override = os.environ.get("CAPRI_BASALT_NATIVE_VISION", "auto").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    with _SLUG_CACHE_LOCK:
+        has_cache = bool(_SLUG_TO_RAW)
+        supported = _UPSTREAM_VISION_SUPPORTED
+    if has_cache or not upstream:
+        return supported
+    try:
+        status, _, body = _upstream_get(upstream, "/v1/models", timeout=3.0)
+        if status == 200:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+            if isinstance(data, dict):
+                rewrite_models_payload(data)
+    except Exception:
+        pass
+    with _SLUG_CACHE_LOCK:
+        return _UPSTREAM_VISION_SUPPORTED
 
 
 def _estimate_tokens(obj: Any) -> int:
@@ -422,12 +456,15 @@ def cap_oversized_tool_results(
     return (out, capped) if capped else (messages, 0)
 
 
-def strip_degenerate_short_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Break 1-2 char assistant EOS degeneration loops in quantized local LLMs.
+def strip_degenerate_short_turns(
+    messages: list[dict[str, Any]],
+    max_short_chars: int = 6,
+) -> tuple[list[dict[str, Any]], int]:
+    """Break 1-6 char assistant premature-EOS degeneration loops in 2-bit quantized local LLMs.
 
-    If conversation history accumulates >= 2 text-only assistant turns of length <= 2 chars
-    (e.g. aborted/degenerate single-letter replies), drop those broken assistant turns (and
-    their paired user prompt) before forwarding so the model does not few-shot imitate them.
+    If conversation history accumulates >= 2 text-only assistant turns of length <= `max_short_chars`
+    (e.g. single letters or 1-word stubs like "Ну", "Да.", "Ага."), drop those broken assistant turns
+    (and their paired user prompt) before forwarding so the model does not few-shot imitate them.
     """
     short_indices: list[int] = []
     for idx, m in enumerate(messages):
@@ -436,7 +473,7 @@ def strip_degenerate_short_turns(messages: list[dict[str, Any]]) -> tuple[list[d
         if m.get("tool_calls"):
             continue
         txt = _msg_plain_text(m)
-        if 0 < len(txt) <= 2:
+        if 0 < len(txt) <= max_short_chars:
             short_indices.append(idx)
     if len(short_indices) < 2:
         return messages, 0
@@ -448,6 +485,35 @@ def strip_degenerate_short_turns(messages: list[dict[str, Any]]) -> tuple[list[d
             drop_set.add(idx - 1)
     cleaned = [m for idx, m in enumerate(messages) if idx not in drop_set]
     return cleaned, len(short_indices)
+
+
+_RECOVERY_HINT = (
+    "\n[IMPORTANT: Always reply in 1-2 complete, natural sentences. "
+    "Never output single letters or 1-word stubs.]"
+)
+
+
+def apply_degeneration_recovery(payload: dict[str, Any], dropped_count: int) -> dict[str, Any]:
+    """Break out of a poisoned KV-cache premature-EOS attractor after stripping short stubs."""
+    if dropped_count < 2:
+        return payload
+    out = dict(payload)
+    sid = str(out.get("session_id") or "capri-kv")
+    out["session_id"] = f"{sid}-rec{dropped_count}"
+    out.setdefault("presence_penalty", 0.35)
+    msgs = out.get("messages")
+    if isinstance(msgs, list) and msgs:
+        new_msgs = list(msgs)
+        first = new_msgs[0]
+        if isinstance(first, dict) and first.get("role") in ("system", "developer") and isinstance(first.get("content"), str):
+            if _RECOVERY_HINT.strip() not in first["content"]:
+                upd = dict(first)
+                upd["content"] = first["content"] + _RECOVERY_HINT
+                new_msgs[0] = upd
+        else:
+            new_msgs.insert(0, {"role": "system", "content": _RECOVERY_HINT.strip()})
+        out["messages"] = new_msgs
+    return out
 
 
 def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -760,11 +826,12 @@ def make_handler(
                         if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/completions"):
                             parsed.setdefault("session_id", derive_session_id(parsed, self.headers))
                             parsed.setdefault("cache_prompt", True)
-                        # Resolve any multimodal images BEFORE acquiring Basalt's INFERENCE_LOCK
-                        # so vision HTTP latency never blocks local parallel=1 inference.
-                        parsed, img_count = resolve_multimodal_images(parsed)
-                        if img_count:
-                            self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
+                        # If Basalt's active model has native vision (e.g. Inkling 2 Mini), pass images
+                        # straight through; otherwise resolve via external Vision middleware BEFORE INFERENCE_LOCK.
+                        if not upstream_supports_native_vision(upstream):
+                            parsed, img_count = resolve_multimodal_images(parsed)
+                            if img_count:
+                                self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
                         if isinstance(parsed.get("messages"), list):
                             capped_msgs, tool_capped = cap_oversized_tool_results(parsed["messages"])
                             if tool_capped:
@@ -773,7 +840,11 @@ def make_handler(
                             cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
                             if degen_dropped:
                                 parsed["messages"] = cleaned_msgs
-                                self.log_message("anti-degeneration guard: stripped %d broken 1-2 char assistant turns", degen_dropped)
+                                parsed = apply_degeneration_recovery(parsed, degen_dropped)
+                                self.log_message(
+                                    "anti-degeneration guard: stripped %d broken short assistant turns and rotated KV slot",
+                                    degen_dropped,
+                                )
                         parsed, dropped = trim_messages_for_context(parsed)
                         if dropped:
                             self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)

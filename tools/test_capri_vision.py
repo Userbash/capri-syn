@@ -445,6 +445,89 @@ class CapriVisionTests(unittest.TestCase):
         self.assertTrue(data_url.startswith("data:image/jpeg;base64,"))
         self.assertEqual((meta["width"], meta["height"]), (1280, 720))
 
+    def test_align_dim_for_vit_snaps_to_40px_multiples(self) -> None:
+        w, h = self.mod.align_dim_for_vit(1920, 1080, max_dim=1280, patch=40)
+        self.assertEqual((w, h), (1280, 720))
+        self.assertEqual(w % 40, 0)
+        self.assertEqual(h % 40, 0)
+
+        w2, h2 = self.mod.align_dim_for_vit(1366, 768, max_dim=1280, patch=40)
+        self.assertLessEqual(w2, 1280)
+        self.assertEqual(w2 % 40, 0)
+        self.assertEqual(h2 % 40, 0)
+
+    def test_discover_local_vision_backend_detects_multimodal_basalt(self) -> None:
+        fake_ok = mock.MagicMock()
+        fake_ok.status_code = 200
+        fake_ok.json.return_value = {
+            "data": [{
+                "id": "Inkling-2-Mini-NVFP4-MX8",
+                "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+            }]
+        }
+        with mock.patch.object(self.mod.requests, "get", return_value=fake_ok):
+            cfg = self.mod.discover_local_vision_backend("http://127.0.0.1:8081/v1", force=True)
+        self.assertIsNotNone(cfg)
+        assert cfg is not None
+        self.assertEqual(cfg.model, "Inkling-2-Mini-NVFP4-MX8")
+        self.assertEqual(cfg.base_url, "http://127.0.0.1:8081/v1")
+
+        # Text-only Basalt must return None so cloud Vision fallback is used
+        fake_text = mock.MagicMock()
+        fake_text.status_code = 200
+        fake_text.json.return_value = {
+            "data": [{
+                "id": "Qwen3.8-Flash-Next-UD-IQ2_XS",
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            }]
+        }
+        with mock.patch.object(self.mod.requests, "get", return_value=fake_text):
+            cfg2 = self.mod.discover_local_vision_backend("http://127.0.0.1:8081/v1", force=True)
+        self.assertIsNone(cfg2)
+
+    def test_vision_request_default_max_tokens_and_40px_alignment_on_non_oversized_images(self) -> None:
+        cfg = self.mod.VisionConfig(
+            base_url="http://127.0.0.1:8081/v1",
+            api_key="local-basalt",
+            model="Inkling-2-Mini",
+        )
+        _, payload = self.mod.build_vision_request(cfg, ["data:image/jpeg;base64,AA=="], "Describe")
+        self.assertGreaterEqual(int(payload.get("max_tokens", 0)), 1024)
+
+        # Even when dimensions are <= max_dim, non-40px height (692) snaps cleanly to 40px multiple (680)
+        img = Image.new("RGB", (1280, 692), (10, 20, 30))
+        _, meta = self.mod.optimize_pil_image(img, max_dim=1280, quality=80)
+        self.assertEqual(meta["width"] % 40, 0)
+        self.assertEqual(meta["height"] % 40, 0)
+
+    def test_ensure_dbus_session_env_recovers_missing_env_in_mcp_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bus_sock = Path(td) / "bus"
+            bus_sock.write_text("", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": td}, clear=False):
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                addr = self.mod._ensure_dbus_session_env()
+                self.assertEqual(addr, f"unix:path={bus_sock}")
+                self.assertEqual(os.environ.get("DBUS_SESSION_BUS_ADDRESS"), f"unix:path={bus_sock}")
+
+    def test_capture_screen_image_falls_back_active_to_full_kwin_before_spectacle(self) -> None:
+        fake_img = Image.new("RGB", (160, 120), (40, 50, 60))
+        calls: list[str] = []
+
+        def fake_kwin(mode: str = "full", timeout_s: float = 4.0) -> Image.Image:
+            calls.append(mode)
+            if mode == "active":
+                raise RuntimeError("no active window")
+            return fake_img
+
+        with mock.patch.object(self.mod, "_HAS_JEEPNEY", True), \
+                mock.patch.object(self.mod, "_ensure_dbus_session_env", return_value="unix:path=/run/user/1000/bus"), \
+                mock.patch.object(self.mod, "capture_screen_kwin_dbus", side_effect=fake_kwin), \
+                mock.patch.object(self.mod, "capture_screen_bytes", side_effect=AssertionError("must not call spectacle")):
+            out = self.mod.capture_screen_image(mode="active")
+        self.assertEqual(calls, ["active", "full"])
+        self.assertEqual(out.size, (160, 120))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -558,6 +558,50 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertLessEqual(bridge.CONTEXT_TRIM_TARGET, 5000)
         self.assertGreaterEqual(bridge.CONTEXT_BUDGET_TOKENS - bridge.CONTEXT_TRIM_TARGET, 5000)
 
+    def test_strip_degenerate_short_turns_catches_2_to_6_char_stubs_and_recovers(self) -> None:
+        msgs = [
+            {"role": "system", "content": "You are Capri."},
+            {"role": "user", "content": "Расскажи про проект"},
+            {"role": "assistant", "content": "Капри работает локально на Wayland и Basalt."},
+            {"role": "user", "content": "Что ещё?"},
+            {"role": "assistant", "content": "Ну"},
+            {"role": "user", "content": "Почему молчишь?"},
+            {"role": "assistant", "content": "Да."},
+            {"role": "user", "content": "Ответь нормально!"},
+            {"role": "assistant", "content": "Ага."},
+            {"role": "user", "content": "Эй!"},
+        ]
+        cleaned, dropped = bridge.strip_degenerate_short_turns(msgs)
+        self.assertEqual(dropped, 3)
+        asst = [m["content"] for m in cleaned if m.get("role") == "assistant"]
+        self.assertEqual(asst, ["Капри работает локально на Wayland и Basalt."])
+        self.assertEqual(cleaned[-1]["content"], "Эй!")
+
+        payload = {"session_id": "capri-kv-abc", "messages": cleaned}
+        recovered = bridge.apply_degeneration_recovery(payload, dropped)
+        self.assertNotEqual(recovered["session_id"], "capri-kv-abc")
+        self.assertGreater(float(recovered.get("presence_penalty", 0.0)), 0.0)
+        self.assertIn("complete", str(recovered["messages"][0]["content"]).lower())
+
+    def test_native_vision_passthrough_detected_from_models_modalities(self) -> None:
+        bridge.rewrite_models_payload({
+            "object": "list",
+            "data": [{
+                "id": "Inkling 2 Mini NVFP4-MX8",
+                "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]},
+            }],
+        })
+        self.assertTrue(bridge.upstream_supports_native_vision())
+
+        bridge.rewrite_models_payload({
+            "object": "list",
+            "data": [{
+                "id": "Qwen3.8-Flash-Next UD-IQ2_XS",
+                "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
+            }],
+        })
+        self.assertFalse(bridge.upstream_supports_native_vision())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -868,6 +868,51 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return out
 
 
+_LOCAL_VISION_CACHE: tuple[float, VisionConfig | None] = (0.0, None)
+_LOCAL_VISION_TTL_S = 30.0
+
+
+def discover_local_vision_backend(
+    bridge_url: str | None = None,
+    force: bool = False,
+) -> VisionConfig | None:
+    """Auto-discover local Basalt native vision (e.g. Inkling 2 Mini) via `/v1/models` input_modalities."""
+    global _LOCAL_VISION_CACHE
+    now = time.monotonic()
+    ts, cached_cfg = _LOCAL_VISION_CACHE
+    if not force and (now - ts) < _LOCAL_VISION_TTL_S:
+        return cached_cfg
+    base = (bridge_url or os.environ.get("CAPRI_VISION_LOCAL_URL", "http://127.0.0.1:8081/v1")).rstrip("/")
+    found: VisionConfig | None = None
+    try:
+        resp = requests.get(f"{base}/models", timeout=1.5)
+        if resp.status_code == 200:
+            data = resp.json()
+            entries = data.get("data") or data.get("models") or []
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                arch = item.get("architecture")
+                mods = arch.get("input_modalities") if isinstance(arch, dict) else None
+                if isinstance(mods, list) and any(str(m).lower() == "image" for m in mods):
+                    model_id = str(item.get("id") or "").strip()
+                    if model_id:
+                        found = VisionConfig(
+                            base_url=base,
+                            api_key="local-basalt",
+                            model=model_id,
+                            wire_api="chat_completions",
+                            detail="auto",
+                            max_dim=1280,
+                            timeout_s=60.0,
+                        )
+                        break
+    except Exception:
+        found = None
+    _LOCAL_VISION_CACHE = (now, found)
+    return found
+
+
 def load_config(env_file: Path | None = None) -> VisionConfig:
     """Load vision settings from process env with fallback to private vision.env file."""
     path = env_file or Path(os.environ.get("CAPRI_VISION_ENV_FILE", str(DEFAULT_ENV_FILE)))
@@ -907,6 +952,18 @@ def load_config(env_file: Path | None = None) -> VisionConfig:
         timeout_s = max(5.0, min(180.0, float(_get("CAPRI_VISION_TIMEOUT", "45"))))
     except ValueError:
         timeout_s = 45.0
+    if _get("CAPRI_VISION_PREFER_LOCAL", "1").lower() not in ("0", "false", "no", "off"):
+        local_cfg = discover_local_vision_backend(_get("CAPRI_VISION_LOCAL_URL") or None)
+        if local_cfg is not None:
+            return VisionConfig(
+                base_url=local_cfg.base_url,
+                api_key=local_cfg.api_key,
+                model=local_cfg.model,
+                wire_api="chat_completions",
+                detail=detail,
+                max_dim=max_dim,
+                timeout_s=max(timeout_s, 60.0),
+            )
     return VisionConfig(
         base_url=base_url,
         api_key=api_key,
@@ -918,9 +975,28 @@ def load_config(env_file: Path | None = None) -> VisionConfig:
     )
 
 
+def _ensure_dbus_session_env() -> str | None:
+    """Ensure DBUS_SESSION_BUS_ADDRESS is populated even when spawned inside a stripped MCP env."""
+    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+    if addr:
+        return addr
+    candidates: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidates.append(Path(xdg) / "bus")
+    if hasattr(os, "getuid"):
+        candidates.append(Path(f"/run/user/{os.getuid()}/bus"))
+    for bus in candidates:
+        if bus.exists():
+            recovered = f"unix:path={bus}"
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = recovered
+            return recovered
+    return None
+
+
 def detect_capture_backend() -> str | None:
     """Return the preferred non-interactive screen capture backend on this desktop."""
-    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+    if _HAS_JEEPNEY and _ensure_dbus_session_env():
         return "kwin_dbus"
     if shutil.which("spectacle"):
         return "spectacle"
@@ -998,11 +1074,12 @@ def capture_screen_image(mode: str = "full", timeout_s: float = 10.0) -> Image.I
         if ring_img is not None:
             return ring_img
 
-    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-        try:
-            return capture_screen_kwin_dbus(mode=mode, timeout_s=min(4.0, timeout_s))
-        except Exception:
-            pass
+    if _HAS_JEEPNEY and _ensure_dbus_session_env():
+        for try_mode in ([mode, "full"] if mode == "active" else [mode]):
+            try:
+                return capture_screen_kwin_dbus(mode=try_mode, timeout_s=min(4.0, timeout_s))
+            except Exception:
+                continue
 
     raw = capture_screen_bytes(mode=mode, timeout_s=timeout_s)
     with Image.open(io.BytesIO(raw)) as im:
@@ -1013,14 +1090,15 @@ def capture_screen_bytes(mode: str = "full", timeout_s: float = 10.0) -> bytes:
     """Capture full screen or active window silently into memory.
     Prefers direct KDE KWin ScreenShot2 D-Bus (~20-35 ms, zero disk I/O), falling back to
     spectacle / grim / scrot cleanly."""
-    if _HAS_JEEPNEY and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-        try:
-            img = capture_screen_kwin_dbus(mode=mode, timeout_s=min(4.0, timeout_s))
-            buf = io.BytesIO()
-            img.save(buf, format="BMP")
-            return buf.getvalue()
-        except Exception:
-            pass
+    if _HAS_JEEPNEY and _ensure_dbus_session_env():
+        for try_mode in ([mode, "full"] if mode == "active" else [mode]):
+            try:
+                img = capture_screen_kwin_dbus(mode=try_mode, timeout_s=min(4.0, timeout_s))
+                buf = io.BytesIO()
+                img.save(buf, format="BMP")
+                return buf.getvalue()
+            except Exception:
+                continue
 
     backend = None
     if shutil.which("spectacle"):
@@ -1059,13 +1137,29 @@ def capture_screen_bytes(mode: str = "full", timeout_s: float = 10.0) -> bytes:
             pass
 
 
+def align_dim_for_vit(width: int, height: int, max_dim: int = 1280, patch: int = 40) -> tuple[int, int]:
+    """Scale (width, height) within `max_dim` and snap to multiples of `patch` (40 px for Inkling 2 Mini ViT)."""
+    w, h = max(patch, int(width)), max(patch, int(height))
+    limit = max(patch, min(2048, int(max_dim)))
+    scale = min(1.0, limit / float(max(w, h)))
+    sw = max(patch, int(round((w * scale) / patch)) * patch)
+    sh = max(patch, int(round((h * scale) / patch)) * patch)
+    if sw > limit:
+        sw = (limit // patch) * patch
+    if sh > limit:
+        sh = (limit // patch) * patch
+    return sw, sh
+
+
 def optimize_pil_image(img: Image.Image, max_dim: int = 1280, quality: int = 82) -> tuple[str, dict[str, int]]:
-    """Resize a PIL Image proportionally with LANCZOS and encode directly to JPEG data URL (zero BMP)."""
+    """Resize a PIL Image proportionally to 40px-aligned ViT geometry and encode as JPEG data URL."""
     orig_w, orig_h = img.size
     work = img.copy() if img.mode == "RGB" else img.convert("RGB")
     max_dim = max(256, min(2048, int(max_dim)))
-    if orig_w > max_dim or orig_h > max_dim:
-        work.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    if orig_w > max_dim or orig_h > max_dim or (orig_w >= 80 and orig_h >= 80 and (orig_w % 40 != 0 or orig_h % 40 != 0)):
+        tw, th = align_dim_for_vit(orig_w, orig_h, max_dim=max_dim, patch=40)
+        if (tw, th) != (orig_w, orig_h):
+            work = work.resize((tw, th), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     work.save(buf, format="JPEG", quality=max(40, min(95, quality)), optimize=True)
     jpeg_bytes = buf.getvalue()
@@ -1143,7 +1237,7 @@ def build_vision_request(
     data_urls: list[str],
     prompt: str,
     detail: str | None = None,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
 ) -> tuple[str, dict[str, Any]]:
     """Build an OpenAI `/v1/chat/completions` or `/v1/responses` multimodal request payload."""
     eff_detail = (detail or cfg.detail or "auto").lower()
@@ -1289,9 +1383,11 @@ def analyze_images(
 
 def vision_status_report(cfg: VisionConfig) -> dict[str, Any]:
     backend = detect_capture_backend()
+    local_cfg = discover_local_vision_backend()
     return {
         "ok": cfg.configured and backend is not None,
         "configured": cfg.configured,
+        "local_native_vision": local_cfg is not None,
         "capture_backend": backend,
         "wire_api": cfg.wire_api,
         "model": cfg.model or None,

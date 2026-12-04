@@ -478,8 +478,10 @@ class WakeEar:
             path = f'{d}/{f}'
             if not os.path.exists(path):
                 return None, f'no {f} (capri-voice-setup)'
-            if sha and hashlib.sha256(open(path, 'rb').read()).hexdigest() != sha:
-                return None, f'{f} is not the expected file'
+            if sha:
+                with open(path, 'rb') as _fh:
+                    if hashlib.sha256(_fh.read()).hexdigest() != sha:
+                        return None, f'{f} is not the expected file'
         try:
             return WakeEar(d), None
         except Exception as e:
@@ -643,9 +645,10 @@ class Vad:
             log(f'vad: no {VAD_FILE}: the energy gate (run tools/capri-voice-setup)')
             return None
         import hashlib
-        if hashlib.sha256(open(path, 'rb').read()).hexdigest() != VAD_SHA:
-            log(f'vad: {VAD_FILE} is not the expected file: the energy gate')
-            return None
+        with open(path, 'rb') as _fh:
+            if hashlib.sha256(_fh.read()).hexdigest() != VAD_SHA:
+                log(f'vad: {VAD_FILE} is not the expected file: the energy gate')
+                return None
         try:
             v = Vad(path)
             v(np.zeros(VAD_FRAME, np.float32))   # a wrong input name fails here, not mid-capture
@@ -1674,7 +1677,8 @@ class Flow:
         import hashlib
         import onnxruntime as ort
         try:
-            b = open(path, 'rb').read()
+            with open(path, 'rb') as _fh:
+                b = _fh.read()
             if hashlib.sha256(b).hexdigest() != KOKORO_INT8_SHA256:
                 log('flow: off (not the kokoro-v1.0.int8.onnx the taps were found in)')
                 return None
@@ -2028,7 +2032,8 @@ class Media:
 
     def restore_saved(self):
         try:
-            st = json.load(open(STATE))
+            with open(STATE) as _fh:
+                st = json.load(_fh)
         except FileNotFoundError:
             return
         except Exception as e:
@@ -2439,6 +2444,28 @@ import concurrent.futures
 def _make_aux_pool(max_workers: int = 2) -> concurrent.futures.ThreadPoolExecutor:
     """Create a bounded worker pool for auxiliary non-blocking voice tasks (filler, SFX, BPM probe)."""
     return concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix='voice-aux')
+
+
+_ECHOED_VOICE_TAG_RE = re.compile(r'^\s*\[voice(?:\s*:\s*|\s+)', re.IGNORECASE)
+_ECHOED_VOICE_PREFIX_RE = re.compile(r'^\s*\[voice\b[^\]]*\]\s*', re.IGNORECASE)
+
+
+def strip_voice_tag(text: str) -> str:
+    """Strip any echoed `[voice: ...]` wrapper so TTS never speaks the literal word 'voice'."""
+    if not text or '[voice' not in text.lower():
+        return text
+    s = text.strip()
+    if not _ECHOED_VOICE_TAG_RE.match(s):
+        return text
+    m_pref = _ECHOED_VOICE_PREFIX_RE.match(s)
+    if m_pref and m_pref.end() < len(s):
+        rest = s[m_pref.end():].strip()
+        if rest and not rest.endswith(']'):
+            return rest
+    inner = _ECHOED_VOICE_TAG_RE.sub('', s, count=1).strip()
+    if inner.endswith(']'):
+        inner = inner[:-1].strip()
+    return inner
 
 
 class Voice:
@@ -3441,6 +3468,9 @@ class Voice:
 
     # -- speech
     def say(self, sid, text, unprompted=False):
+        text = strip_voice_tag(text)
+        if not text.strip():
+            return
         with self.cv:
             if sid in self.gate.skipped or sid in self.gate.dropped:
                 return

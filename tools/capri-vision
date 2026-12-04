@@ -25,6 +25,7 @@ import base64
 import concurrent.futures
 import hashlib
 import io
+import itertools
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -952,7 +955,12 @@ def load_config(env_file: Path | None = None) -> VisionConfig:
         timeout_s = max(5.0, min(180.0, float(_get("CAPRI_VISION_TIMEOUT", "45"))))
     except ValueError:
         timeout_s = 45.0
-    if _get("CAPRI_VISION_PREFER_LOCAL", "1").lower() not in ("0", "false", "no", "off"):
+    # Protect Basalt parallel=1 KV cache: when an external Vision API is configured, use it by default
+    # and fall back to local Basalt native Vision when offline/unconfigured (or if CAPRI_VISION_PREFER_LOCAL=1).
+    prefer_local = _get("CAPRI_VISION_PREFER_LOCAL", "fallback").lower()
+    has_external = bool(base_url and api_key and model)
+    want_local = prefer_local in ("1", "true", "yes", "on") or (prefer_local == "fallback" and not has_external)
+    if want_local:
         local_cfg = discover_local_vision_backend(_get("CAPRI_VISION_LOCAL_URL") or None)
         if local_cfg is not None:
             return VisionConfig(
@@ -1412,16 +1420,220 @@ def _pil_to_jpeg_bytes(img: Image.Image, max_dim: int = 1280, quality: int = 82)
     return buf.getvalue()
 
 
+_CAPTURE_GEN = itertools.count(1)
+_CAPTURE_LATEST: int = 0
+_CAPTURE_LOCK = threading.Lock()
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_DOC_MAX_BYTES = 20 * 1024 * 1024
+_DOCX_XML_MAX_BYTES = 10 * 1024 * 1024
+
+
+def next_capture_ticket() -> int:
+    """Issue a monotonic capture generation ticket so superseded frames are detectable."""
+    global _CAPTURE_LATEST
+    with _CAPTURE_LOCK:
+        ticket = next(_CAPTURE_GEN)
+        _CAPTURE_LATEST = ticket
+        return ticket
+
+
+def is_capture_ticket_current(ticket: int) -> bool:
+    """Return True if `ticket` is still the latest issued capture generation."""
+    with _CAPTURE_LOCK:
+        return ticket == _CAPTURE_LATEST
+
+
+def parse_kscreen_outputs(raw: str) -> list[dict[str, Any]]:
+    """Parse `kscreen-doctor -o` output into sorted monitor geometry records."""
+    clean = _ANSI_ESC_RE.sub("", raw or "")
+    monitors: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for line in clean.splitlines():
+        s = line.strip()
+        if s.startswith("Output:"):
+            if cur is not None and cur.get("enabled") and cur.get("w", 0) > 0 and cur.get("h", 0) > 0:
+                monitors.append(cur)
+            parts = s.split()
+            name = parts[2] if len(parts) >= 3 else f"output-{len(monitors) + 1}"
+            cur = {"name": name, "x": 0, "y": 0, "w": 0, "h": 0, "scale": 1.0, "priority": 99, "enabled": False}
+            continue
+        if cur is None:
+            continue
+        if s == "enabled":
+            cur["enabled"] = True
+        elif s.startswith("priority "):
+            try:
+                cur["priority"] = int(s.split()[1])
+            except (IndexError, ValueError):
+                pass
+        elif s.startswith("Scale:"):
+            try:
+                cur["scale"] = max(0.25, float(s.split(":", 1)[1].strip()))
+            except ValueError:
+                pass
+        elif s.startswith("Geometry:"):
+            m = re.search(r"(-?\d+)\s*,\s*(-?\d+)\s+(\d+)x(\d+)", s)
+            if m:
+                cur["x"] = int(m.group(1))
+                cur["y"] = int(m.group(2))
+                cur["w"] = int(m.group(3))
+                cur["h"] = int(m.group(4))
+    if cur is not None and cur.get("enabled") and cur.get("w", 0) > 0 and cur.get("h", 0) > 0:
+        monitors.append(cur)
+    monitors.sort(key=lambda mon: (int(mon["x"]), int(mon["y"]), str(mon["name"])))
+    return monitors
+
+
+def discover_monitors(timeout_s: float = 2.0) -> list[dict[str, Any]]:
+    """Discover active desktop monitors via `kscreen-doctor -o` (KDE Wayland) with empty fallback."""
+    if not shutil.which("kscreen-doctor"):
+        return []
+    try:
+        cp = subprocess.run(
+            ["kscreen-doctor", "-o"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout:
+            return parse_kscreen_outputs(cp.stdout)
+    except Exception:
+        pass
+    return []
+
+
+def select_monitor(monitors: list[dict[str, Any]], selector: str) -> dict[str, Any] | None:
+    """Select one monitor by physical position (`left`/`right`/`primary`), 1-based index, or connector name."""
+    if not monitors:
+        return None
+    sel = (selector or "").strip().lower()
+    if not sel or sel in ("all", "full"):
+        return None
+    if sel == "left":
+        return min(monitors, key=lambda m: (int(m["x"]), int(m["y"])))
+    if sel == "right":
+        return max(monitors, key=lambda m: (int(m["x"]) + int(m["w"]), -int(m["y"])))
+    if sel in ("primary", "main", "focused"):
+        return min(monitors, key=lambda m: (int(m.get("priority", 99)), int(m["x"])))
+    if sel.isdigit():
+        idx = int(sel) - 1
+        if 0 <= idx < len(monitors):
+            return monitors[idx]
+    for m in monitors:
+        if str(m.get("name", "")).lower() == sel:
+            return m
+    return None
+
+
+def crop_image_to_monitor(
+    img: Image.Image,
+    monitors: list[dict[str, Any]],
+    target: dict[str, Any] | None,
+) -> Image.Image:
+    """Crop a full-desktop screenshot to `target` monitor bounds, scaling cleanly for fractional HiDPI."""
+    if target is None or not monitors:
+        return img
+    min_x = min(int(m["x"]) for m in monitors)
+    min_y = min(int(m["y"]) for m in monitors)
+    max_x = max(int(m["x"]) + int(m["w"]) for m in monitors)
+    max_y = max(int(m["y"]) + int(m["h"]) for m in monitors)
+    span_w = max(1, max_x - min_x)
+    span_h = max(1, max_y - min_y)
+    sx = img.width / float(span_w)
+    sy = img.height / float(span_h)
+    x1 = max(0, min(img.width - 1, int(round((int(target["x"]) - min_x) * sx))))
+    y1 = max(0, min(img.height - 1, int(round((int(target["y"]) - min_y) * sy))))
+    x2 = max(x1 + 1, min(img.width, int(round((int(target["x"]) + int(target["w"]) - min_x) * sx))))
+    y2 = max(y1 + 1, min(img.height, int(round((int(target["y"]) + int(target["h"]) - min_y) * sy))))
+    return img.crop((x1, y1, x2, y2))
+
+
+def read_document(path: str, max_chars: int = 12000, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Safely extract readable text from local PDF (`pdftotext`), DOCX (stdlib XML), or plain text files."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return {"ok": False, "error": f"file not found: {path}"}
+    size = p.stat().st_size
+    if size > _DOC_MAX_BYTES:
+        return {"ok": False, "error": f"file too large ({size} bytes > {_DOC_MAX_BYTES})"}
+    ext = p.suffix.lower()
+    cap = max(256, min(64000, int(max_chars)))
+
+    if ext == ".pdf":
+        if not shutil.which("pdftotext"):
+            return {"ok": False, "error": "pdftotext not installed (install poppler-utils)"}
+        try:
+            cp = subprocess.run(
+                ["pdftotext", "-enc", "UTF-8", str(p), "-"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if cp.returncode != 0:
+                return {"ok": False, "error": f"pdftotext failed: {(cp.stderr or '').strip()[:200]}"}
+            text = (cp.stdout or "").strip()
+            return {"ok": True, "path": str(p), "format": "pdf", "chars": len(text), "text": text[:cap], "truncated": len(text) > cap}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                if "word/document.xml" not in zf.namelist():
+                    return {"ok": False, "error": "invalid docx: missing word/document.xml"}
+                info = zf.getinfo("word/document.xml")
+                if info.file_size > _DOCX_XML_MAX_BYTES:
+                    return {"ok": False, "error": "docx xml exceeds safety cap"}
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paragraphs: list[str] = []
+            for para in root.iter():
+                if para.tag.endswith("}p") or para.tag == "p":
+                    runs = [
+                        node.text for node in para.iter()
+                        if (node.tag.endswith("}t") or node.tag == "t") and node.text
+                    ]
+                    line = "".join(runs).strip()
+                    if line:
+                        paragraphs.append(line)
+            text = "\n".join(paragraphs)
+            return {"ok": True, "path": str(p), "format": "docx", "chars": len(text), "text": text[:cap], "truncated": len(text) > cap}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    if ext in (".txt", ".md", ".json", ".toml", ".yaml", ".yml", ".csv", ".log", ".py", ".rs", ".go"):
+        try:
+            raw_text = p.read_bytes()[:512 * 1024].decode("utf-8", errors="replace").strip()
+            return {"ok": True, "path": str(p), "format": ext.lstrip("."), "chars": len(raw_text), "text": raw_text[:cap], "truncated": len(raw_text) > cap}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return {"ok": False, "error": f"unsupported document extension: {ext}"}
+
+
 def see_screen(
     cfg: VisionConfig,
     mode: str = "full",
     prompt: str = DEFAULT_SCREEN_PROMPT,
     detail: str | None = None,
     max_dim: int | None = None,
+    screen: str | None = None,
 ) -> dict[str, Any]:
-    img = capture_screen_image(mode="active" if mode == "active" else "full")
+    ticket = next_capture_ticket()
+    eff_mode = "full" if screen else ("active" if mode == "active" else "full")
+    img = capture_screen_image(mode=eff_mode)
+    if screen:
+        mons = discover_monitors()
+        target = select_monitor(mons, screen)
+        if target is not None:
+            img = crop_image_to_monitor(img, mons, target)
     raw = _pil_to_jpeg_bytes(img, max_dim=max_dim or cfg.max_dim)
-    return analyze_images(cfg, [raw], prompt=prompt, detail=detail, max_dim=max_dim)
+    res = analyze_images(cfg, [raw], prompt=prompt, detail=detail, max_dim=max_dim)
+    res["capture_ticket"] = ticket
+    res["stale"] = not is_capture_ticket_current(ticket)
+    return res
 
 
 def watch_burst(
@@ -1504,6 +1716,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["full", "active"], "default": "full"},
+                "screen": {"type": "string", "description": "Optional monitor selector: left, right, primary, 1, 2, or connector name (e.g. DP-3, HDMI-A-1)."},
                 "prompt": {"type": "string", "description": "What to look for or explain on the screen."},
                 "detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "auto"},
                 "max_dim": {"type": "integer", "minimum": 256, "maximum": 2048, "default": 1280},
@@ -1538,6 +1751,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "description": "What to analyze in the image."},
                 "timestamp_s": {"type": "number", "minimum": 0, "description": "Timestamp in seconds for video files."},
                 "detail": {"type": "string", "enum": ["auto", "low", "high"], "default": "auto"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "vision_read_document",
+        "description": "Extract clean text from a local PDF, DOCX, Markdown, or plain text file (0 tokens, bounded & fast). Read-only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the local PDF, DOCX, or text file."},
+                "max_chars": {"type": "integer", "minimum": 256, "maximum": 64000, "default": 12000},
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -1595,6 +1821,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: VisionConfig | None = None) -> 
                     prompt=str(args.get("prompt") or DEFAULT_SCREEN_PROMPT),
                     detail=args.get("detail"),
                     max_dim=args.get("max_dim"),
+                    screen=args.get("screen"),
                 )
             elif name == "vision_watch_burst":
                 out = watch_burst(
@@ -1611,6 +1838,11 @@ def handle_mcp_request(req: dict[str, Any], cfg: VisionConfig | None = None) -> 
                     [raw],
                     prompt=str(args.get("prompt") or DEFAULT_SCREEN_PROMPT),
                     detail=args.get("detail"),
+                )
+            elif name == "vision_read_document":
+                out = read_document(
+                    str(args.get("path", "")),
+                    max_chars=int(args.get("max_chars", 12000)),
                 )
             else:
                 return {
@@ -1643,23 +1875,46 @@ def handle_mcp_request(req: dict[str, Any], cfg: VisionConfig | None = None) -> 
     }
 
 
+_MCP_SEND_LOCK = threading.Lock()
+
+
+def _mcp_write_response(resp: dict[str, Any] | None) -> None:
+    """Thread-safely serialize and flush one JSON-RPC 2.0 response frame to stdout."""
+    if resp is None:
+        return
+    line = json.dumps(resp, ensure_ascii=False) + "\n"
+    with _MCP_SEND_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
 def run_mcp_stdio() -> int:
+    """Run non-blocking JSON-RPC 2.0 MCP stdio loop with concurrent tool dispatch."""
     prewarm_ocr_async()
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = handle_mcp_request(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="capri-vision-mcp")
+    in_flight: list[concurrent.futures.Future[None]] = []
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _mcp_write_response({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
+            if isinstance(req, dict) and req.get("method") == "tools/call":
+                in_flight = [f for f in in_flight if not f.done()]
+                in_flight.append(pool.submit(lambda r=req: _mcp_write_response(handle_mcp_request(r))))
+            else:
+                _mcp_write_response(handle_mcp_request(req))
+    finally:
+        for fut in in_flight:
+            try:
+                fut.result(timeout=30.0)
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
     return 0
 
 

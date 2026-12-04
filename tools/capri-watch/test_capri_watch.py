@@ -152,7 +152,7 @@ class ConfigTest(unittest.TestCase):
         on = {k for k in cw.EVENTS if c["event"][k]["enabled"]}
         self.assertEqual(on, {"ci_failed", "approval_waiting", "session_error", "unit_failed", "disk_low", "backup_failed"})
         self.assertEqual(set(cw.EVENTS) - on, {"pr_opened", "pr_merged", "review_requested", "long_turn", "release",
-                                               "battery_low", "gpu_hot", "calendar", "screen_alert"})
+                                               "battery_low", "gpu_hot", "calendar", "screen_alert", "reminder_due"})
         self.assertEqual(c["event"]["approval_waiting"]["after_s"], 30)
         self.assertEqual((c["event"]["disk_low"]["min_free_pct"], c["event"]["disk_low"]["min_free_gb"]), (10, 20))
         self.assertEqual(c["safeguards"]["quiet_hours"], "", "quiet hours default off")
@@ -903,6 +903,69 @@ class ScreenAlertTest(unittest.TestCase):
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0].kind, "screen_alert")
         self.assertIn("Traceback", evs[0].text)
+
+
+class ReminderSourceTest(unittest.TestCase):
+    def test_reminder_source_pops_due_reminders_once_from_sqlite(self):
+        import sqlite3
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, "memory.db")
+            conn = sqlite3.connect(db)
+            conn.execute(
+                """
+                CREATE TABLE reminders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    text TEXT NOT NULL,
+                    due_ts REAL NOT NULL,
+                    created_ts REAL NOT NULL,
+                    fired INTEGER NOT NULL DEFAULT 0,
+                    fired_ts REAL
+                )
+                """
+            )
+            conn.execute("INSERT INTO reminders(text, due_ts, created_ts, fired) VALUES (?, ?, ?, 0)", ("Check deploy", 1000.0, 900.0))
+            conn.execute("INSERT INTO reminders(text, due_ts, created_ts, fired) VALUES (?, ?, ?, 0)", ("Future task", 5000.0, 900.0))
+            conn.commit()
+            conn.close()
+
+            cfg = config(f'[event.reminder_due]\nenabled = true\ndb_path = "{db}"\n')
+            w = cw.Watcher(cfg, sysx=FakeSys(), dry_run=True, state={})
+            src = [s for s in w.sources if s.name == "reminders"][0]
+            evs = src.poll(1050.0)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0].kind, "reminder_due")
+            self.assertIn("Check deploy", evs[0].text)
+            # Must not fire twice
+            self.assertEqual(src.poll(1060.0), [])
+
+    def test_watcher_tick_polls_due_sources_concurrently(self):
+        import time
+
+        class SlowSrc(cw.Source):
+            def __init__(self, n, watcher):
+                self.name = n
+                self.kinds = ("disk_low",)
+                super().__init__(watcher)
+
+            def active(self):
+                return True
+
+            def poll(self, now):
+                time.sleep(0.12)
+                return [cw.Ev("disk_low", f"k:{self.name}", f"ev {self.name}")]
+
+        cfg = config("")
+        buf = io.StringIO()
+        w = cw.Watcher(cfg, sysx=FakeSys(), dry_run=True, out=buf, state={})
+        w.sources = [SlowSrc(f"s{i}", w) for i in range(3)]
+        t0 = time.monotonic()
+        w.tick(T0, force=True)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.28, f"Expected 3 sources to poll concurrently (<0.28s), took {elapsed:.3f}s")
+        for i in range(3):
+            self.assertIn(f"ev s{i}", buf.getvalue())
 
 
 if __name__ == "__main__":

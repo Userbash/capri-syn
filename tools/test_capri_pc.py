@@ -277,6 +277,39 @@ class CapriPcSecurityAndTddTest(unittest.TestCase):
         self.assertEqual(res, {"k0": "v0", "k1": "v1", "k2": "v2", "k3": "v3"})
         self.assertLess(elapsed, 0.28, f"Expected parallel probe fan-out (<0.28s), took {elapsed:.3f}s")
 
+    def test_job_manager_runs_async_strips_ansi_and_stops_safely_with_pidfd(self) -> None:
+        import os
+        import sys
+        import time as _time
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = self.pc.JobManager(Path(td) / "jobs")
+            # 1. Fast job with ANSI escapes
+            j1 = mgr.start_job([sys.executable, "-c", r'print("\x1b[32mBUILD_OK\x1b[0m")'])
+            self.assertTrue(j1["ok"])
+            jid1 = str(j1["id"])
+            for _ in range(40):
+                st = mgr.job_status(jid1)
+                if not st["running"]:
+                    break
+                _time.sleep(0.05)
+            tail = mgr.job_tail(jid1)
+            self.assertTrue(tail["ok"])
+            self.assertIn("BUILD_OK", tail["text"])
+            self.assertNotIn("\x1b[", tail["text"])
+
+            # 2. Long-running job stopped safely via pidfd + starttime verification
+            j2 = mgr.start_job([sys.executable, "-c", "import time; time.sleep(30)"])
+            self.assertTrue(j2["ok"])
+            jid2 = str(j2["id"])
+            self.assertTrue(mgr.job_status(jid2)["running"])
+            stopped = mgr.stop_job(jid2)
+            self.assertTrue(stopped["ok"])
+            self.assertTrue(stopped["signaled"])
+
+            # 3. PID-reuse guard: mismatched starttime MUST refuse to signal
+            self.assertFalse(self.pc.terminate_pid_safe(os.getpid(), expected_starttime="0"))
+
 
 if __name__ == "__main__":
     unittest.main()

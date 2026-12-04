@@ -598,6 +598,15 @@ def _open_memory_db(paths: RegistryPaths) -> sqlite3.Connection:
             INSERT INTO facts_fts(facts_fts, rowid, key, fact, tags) VALUES('delete', old.rowid, old.key, old.fact, old.tags);
             INSERT INTO facts_fts(rowid, key, fact, tags) VALUES (new.rowid, new.key, new.fact, new.tags);
         END;
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            due_ts REAL NOT NULL,
+            created_ts REAL NOT NULL,
+            fired INTEGER NOT NULL DEFAULT 0,
+            fired_ts REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(fired, due_ts);
         """
     )
     return conn
@@ -673,6 +682,114 @@ def memory_forget(paths: RegistryPaths, key: str) -> dict[str, Any]:
         cur = conn.execute("DELETE FROM facts WHERE key = ?", (clean_key,))
         conn.commit()
         return {"ok": True, "key": clean_key, "deleted": cur.rowcount > 0}
+    finally:
+        conn.close()
+
+
+def reminder_add(
+    paths: RegistryPaths,
+    text: str,
+    delay_s: float | None = None,
+    due_iso: str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Schedule a persistent reminder or timer in SQLite WAL memory.db."""
+    import datetime as _dt
+
+    clean_text = text.strip()[:500]
+    if not clean_text:
+        return {"ok": False, "error": "Reminder text must be non-empty"}
+    now = float(now_ts) if now_ts is not None else time.time()
+    due_ts: float | None = None
+    if delay_s is not None:
+        due_ts = now + max(1.0, float(delay_s))
+    elif due_iso:
+        try:
+            parsed = _dt.datetime.fromisoformat(due_iso.strip())
+            if parsed.tzinfo is None:
+                parsed = parsed.astimezone()
+            due_ts = parsed.timestamp()
+        except ValueError as exc:
+            return {"ok": False, "error": f"Invalid ISO timestamp: {exc}"}
+    if due_ts is None:
+        return {"ok": False, "error": "Provide delay_s or due_iso"}
+    conn = _open_memory_db(paths)
+    try:
+        cur = conn.execute(
+            "INSERT INTO reminders(text, due_ts, created_ts, fired) VALUES (?, ?, ?, 0)",
+            (clean_text, due_ts, now),
+        )
+        conn.commit()
+        return {"ok": True, "id": int(cur.lastrowid or 0), "text": clean_text, "due_ts": due_ts}
+    finally:
+        conn.close()
+
+
+def reminder_list(paths: RegistryPaths, include_fired: bool = False, limit: int = 50) -> list[dict[str, Any]]:
+    """List pending (or all) scheduled reminders ordered by due timestamp."""
+    if not _memory_db_path(paths).exists():
+        return []
+    lim = max(1, min(int(limit), 200))
+    conn = _open_memory_db(paths)
+    try:
+        if include_fired:
+            rows = conn.execute(
+                "SELECT id, text, due_ts, created_ts, fired, fired_ts FROM reminders ORDER BY due_ts ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, text, due_ts, created_ts, fired, fired_ts FROM reminders WHERE fired = 0 ORDER BY due_ts ASC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "text": str(r[1]),
+                "due_ts": float(r[2]),
+                "created_ts": float(r[3]),
+                "fired": bool(r[4]),
+                "fired_ts": float(r[5]) if r[5] is not None else None,
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def reminder_cancel(paths: RegistryPaths, reminder_id: int) -> dict[str, Any]:
+    """Delete a scheduled reminder by ID."""
+    if not _memory_db_path(paths).exists():
+        return {"ok": True, "id": int(reminder_id), "deleted": False}
+    conn = _open_memory_db(paths)
+    try:
+        cur = conn.execute("DELETE FROM reminders WHERE id = ?", (int(reminder_id),))
+        conn.commit()
+        return {"ok": True, "id": int(reminder_id), "deleted": cur.rowcount > 0}
+    finally:
+        conn.close()
+
+
+def reminder_pop_due(paths: RegistryPaths, now_ts: float | None = None) -> list[dict[str, Any]]:
+    """Atomically mark due reminders as fired and return them so each fires at most once."""
+    if not _memory_db_path(paths).exists():
+        return []
+    now = float(now_ts) if now_ts is not None else time.time()
+    conn = _open_memory_db(paths)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id, text, due_ts FROM reminders WHERE fired = 0 AND due_ts <= ? ORDER BY due_ts ASC",
+            (now,),
+        ).fetchall()
+        if rows:
+            ids = [(now, int(r[0])) for r in rows]
+            conn.executemany("UPDATE reminders SET fired = 1, fired_ts = ? WHERE id = ?", ids)
+        conn.commit()
+        return [{"id": int(r[0]), "text": str(r[1]), "due_ts": float(r[2])} for r in rows]
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -768,6 +885,44 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "reminder_add",
+        "description": "Schedule a persistent reminder or timer (e.g. delay_s=600 for 10 minutes, or due_iso='2026-12-05T09:00:00'). Wakes Capri automatically via capri-watch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "What to remind the user about."},
+                "delay_s": {"type": "number", "minimum": 1, "description": "Relative delay in seconds from now."},
+                "due_iso": {"type": "string", "description": "Optional ISO-8601 local/UTC due timestamp."},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reminder_list",
+        "description": "List active pending reminders and timers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_fired": {"type": "boolean", "default": False},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "reminder_cancel",
+        "description": "Cancel and remove a scheduled reminder or timer by its numeric ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "minimum": 1, "description": "Reminder ID from reminder_add or reminder_list."},
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -815,6 +970,22 @@ def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) 
                 out = {"ok": True, "count": len(res), "results": res}
             elif name == "memory_forget":
                 out = memory_forget(p, str(args.get("key", "")))
+            elif name == "reminder_add":
+                out = reminder_add(
+                    p,
+                    str(args.get("text", "")),
+                    delay_s=args.get("delay_s"),
+                    due_iso=args.get("due_iso"),
+                )
+            elif name == "reminder_list":
+                res = reminder_list(
+                    p,
+                    include_fired=bool(args.get("include_fired", False)),
+                    limit=int(args.get("limit", 50)),
+                )
+                out = {"ok": True, "count": len(res), "reminders": res}
+            elif name == "reminder_cancel":
+                out = reminder_cancel(p, int(args.get("id", 0)))
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
             return {
@@ -839,23 +1010,46 @@ def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) 
 
 
 def run_mcp_stdio() -> int:
+    """Run non-blocking JSON-RPC 2.0 MCP stdio loop with concurrent tool dispatch."""
+    import concurrent.futures
+    import threading
+
     paths = default_paths()
     refresh_registry(paths, force=False)
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+    send_lock = threading.Lock()
+
+    def _emit(resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        frame = json.dumps(resp, ensure_ascii=False) + "\n"
+        with send_lock:
+            sys.stdout.write(frame)
             sys.stdout.flush()
-            continue
-        resp = handle_mcp_request(req, paths=paths)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="capri-registry-mcp")
+    in_flight: list[concurrent.futures.Future[None]] = []
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
+            if isinstance(req, dict) and req.get("method") == "tools/call":
+                in_flight = [f for f in in_flight if not f.done()]
+                in_flight.append(pool.submit(lambda r=req: _emit(handle_mcp_request(r, paths=paths))))
+            else:
+                _emit(handle_mcp_request(req, paths=paths))
+    finally:
+        for fut in in_flight:
+            try:
+                fut.result(timeout=30.0)
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
     return 0
 
 

@@ -39,9 +39,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -959,6 +961,209 @@ def cmd_kill(args: list[str]) -> int:
     return r.returncode
 
 
+_JOB_ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]")
+_JOB_MAX_CONCURRENT = 8
+_JOB_OUTPUT_CAP_BYTES = 256 * 1024
+
+
+def read_proc_starttime(pid: int) -> str | None:
+    """Read immutable kernel start time (field 22) from `/proc/<pid>/stat` to guard against PID reuse."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="ignore")
+        rest = raw.rsplit(")", 1)[1].split()
+        return rest[19] if len(rest) > 19 else None
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def terminate_pid_safe(pid: int, expected_starttime: str | None) -> bool:
+    """Send SIGTERM via `pidfd_open` + `pidfd_send_signal` only if kernel `starttime` still matches."""
+    if pid <= 1 or not expected_starttime:
+        return False
+    cur_start = read_proc_starttime(pid)
+    if cur_start != expected_starttime:
+        return False
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send = getattr(signal, "pidfd_send_signal", None)
+    if callable(pidfd_open) and callable(pidfd_send):
+        fd = -1
+        try:
+            fd = int(pidfd_open(pid))
+            if read_proc_starttime(pid) != expected_starttime:
+                return False
+            pidfd_send(fd, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    try:
+        os.kill(pid, signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI/VT100 terminal control sequences from captured job output."""
+    return _JOB_ANSI_RE.sub("", text or "")
+
+
+class JobManager:
+    """Non-blocking background command manager with private 0700 state, 256 KiB cap, and pidfd stop."""
+
+    def __init__(self, state_dir: Path | None = None) -> None:
+        base = state_dir or (Path.home() / ".local" / "state" / "capri-pc" / "jobs")
+        self.state_dir = base
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.state_dir, 0o700)
+        except OSError:
+            pass
+
+    def _meta_path(self, job_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "", job_id)[:40]
+        return self.state_dir / f"{safe}.json"
+
+    def _log_path(self, job_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "", job_id)[:40]
+        return self.state_dir / f"{safe}.log"
+
+    def _is_alive(self, pid: int, expected_start: str | None) -> bool:
+        if pid <= 1 or not expected_start:
+            return False
+        return read_proc_starttime(pid) == expected_start
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        """List tracked background jobs with live running status."""
+        out: list[dict[str, Any]] = []
+        for p in sorted(self.state_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:32]:
+            try:
+                meta = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = int(meta.get("pid") or 0)
+            st_time = meta.get("starttime")
+            meta["running"] = self._is_alive(pid, str(st_time) if st_time else None)
+            out.append(meta)
+        return out
+
+    def start_job(self, argv: list[str], cwd: str | None = None) -> dict[str, Any]:
+        """Launch a non-shell background process and record its PID + kernel starttime."""
+        if not argv or not argv[0].strip():
+            return {"ok": False, "error": "empty argv"}
+        active = sum(1 for j in self.list_jobs() if j.get("running"))
+        if active >= _JOB_MAX_CONCURRENT:
+            return {"ok": False, "error": f"max concurrent jobs reached ({_JOB_MAX_CONCURRENT})"}
+        job_id = f"job-{uuid.uuid4().hex[:10]}"
+        log_path = self._log_path(job_id)
+        try:
+            with open(log_path, "wb") as log_f:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=cwd or None,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            log_path.unlink(missing_ok=True)
+            return {"ok": False, "error": str(exc)}
+        self._procs[job_id] = proc
+        starttime = read_proc_starttime(proc.pid)
+        meta = {
+            "id": job_id,
+            "pid": proc.pid,
+            "starttime": starttime,
+            "argv": argv,
+            "cwd": cwd or os.getcwd(),
+            "started_at": time.time(),
+            "log_path": str(log_path),
+        }
+        self._meta_path(job_id).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, **meta, "running": True}
+
+    def job_status(self, job_id: str) -> dict[str, Any]:
+        """Return live running state and metadata for a tracked job."""
+        mp = self._meta_path(job_id)
+        if not mp.is_file():
+            return {"ok": False, "error": f"unknown job: {job_id}", "running": False}
+        proc = self._procs.get(job_id)
+        if proc is not None and proc.poll() is not None:
+            self._procs.pop(job_id, None)
+        meta = json.loads(mp.read_text(encoding="utf-8"))
+        pid = int(meta.get("pid") or 0)
+        st_time = meta.get("starttime")
+        running = self._is_alive(pid, str(st_time) if st_time else None)
+        return {"ok": True, **meta, "running": running}
+
+    def job_tail(self, job_id: str, max_chars: int = 8000) -> dict[str, Any]:
+        """Return bounded ANSI-stripped tail of the job log (capped at 256 KiB raw)."""
+        lp = self._log_path(job_id)
+        if not lp.is_file():
+            return {"ok": False, "error": f"log not found for job: {job_id}"}
+        size = lp.stat().st_size
+        with open(lp, "rb") as fh:
+            if size > _JOB_OUTPUT_CAP_BYTES:
+                fh.seek(size - _JOB_OUTPUT_CAP_BYTES)
+            raw = fh.read(_JOB_OUTPUT_CAP_BYTES)
+        clean = strip_ansi(raw.decode("utf-8", errors="replace"))
+        cap = max(256, min(32000, int(max_chars)))
+        return {"ok": True, "id": job_id, "bytes": size, "truncated": size > _JOB_OUTPUT_CAP_BYTES or len(clean) > cap, "text": clean[-cap:]}
+
+    def stop_job(self, job_id: str) -> dict[str, Any]:
+        """Safely terminate a tracked job using pidfd + kernel starttime verification."""
+        st = self.job_status(job_id)
+        if not st.get("ok"):
+            return st
+        pid = int(st.get("pid") or 0)
+        starttime = st.get("starttime")
+        signaled = terminate_pid_safe(pid, str(starttime) if starttime else None)
+        proc = self._procs.pop(job_id, None)
+        if proc is not None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return {"ok": True, "id": job_id, "pid": pid, "signaled": signaled}
+
+
+def cmd_job(args: list[str]) -> int:
+    """CLI handler for `capri-pc job list|start|status|tail|stop`."""
+    if not args:
+        print("usage: capri-pc job list|start <cmd...>|status <id>|tail <id>|stop <id>", file=sys.stderr)
+        return 2
+    mgr = JobManager()
+    sub = args[0]
+    if sub == "list":
+        print(json.dumps(mgr.list_jobs(), ensure_ascii=False, indent=2))
+        return 0
+    if sub == "start" and len(args) >= 2:
+        res = mgr.start_job(args[1:])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if sub == "status" and len(args) >= 2:
+        res = mgr.job_status(args[1])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if sub == "tail" and len(args) >= 2:
+        res = mgr.job_tail(args[1])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if sub == "stop" and len(args) >= 2:
+        res = mgr.stop_job(args[1])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    print("usage: capri-pc job list|start <cmd...>|status <id>|tail <id>|stop <id>", file=sys.stderr)
+    return 2
+
+
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -1011,6 +1216,8 @@ def main() -> int:
         return _run(["loginctl", "lock-session"]).returncode
     if cmd == "kill":
         return cmd_kill(rest)
+    if cmd == "job":
+        return cmd_job(rest)
     print(f"unknown subcommand: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
     return 2
 

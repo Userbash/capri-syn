@@ -1235,6 +1235,18 @@ class RussianNaturalTts(unittest.TestCase):
         finally:
             pool.shutdown(wait=True)
 
+    def test_strip_voice_tag_removes_echoed_voice_prefix_for_tts(self):
+        self.assertEqual(
+            CV.strip_voice_tag("[voice: Привет, чумба! Всё работает.]"),
+            "Привет, чумба! Всё работает.",
+        )
+        self.assertEqual(
+            CV.strip_voice_tag("[voice: spoken; read aloud.] Тест ответа"),
+            "Тест ответа",
+        )
+        self.assertEqual(CV.strip_voice_tag("[voice: ]"), "")
+        self.assertEqual(CV.strip_voice_tag("Обычный текст без тега."), "Обычный текст без тега.")
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

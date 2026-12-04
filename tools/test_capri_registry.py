@@ -260,6 +260,75 @@ class CapriRegistryTests(unittest.TestCase):
             self.assertTrue(fg["deleted"])
             self.assertEqual(mod.memory_recall(paths, "VRAM", limit=5), [])
 
+    def test_reminders_add_list_pop_due_and_cancel_with_mcp_exposure(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = mod.RegistryPaths(
+                skill_dirs=[],
+                agent_dirs=[],
+                mcp_json_files=[],
+                mcp_toml_files=[],
+                mcp_descriptor_files=[],
+                db_path=root / "registry.db",
+            )
+            now = 1_800_000_000.0
+            r1 = mod.reminder_add(paths, "Check cluster deploy", delay_s=60, now_ts=now)
+            self.assertTrue(r1["ok"])
+            self.assertGreater(int(r1["id"]), 0)
+            r2 = mod.reminder_add(paths, "Drink water", delay_s=300, now_ts=now)
+            self.assertTrue(r2["ok"])
+
+            pending = mod.reminder_list(paths)
+            self.assertEqual(len(pending), 2)
+
+            # Before due_ts: nothing pops
+            self.assertEqual(mod.reminder_pop_due(paths, now_ts=now + 30), [])
+            # At now + 65: r1 pops exactly once
+            due = mod.reminder_pop_due(paths, now_ts=now + 65)
+            self.assertEqual(len(due), 1)
+            self.assertEqual(due[0]["text"], "Check cluster deploy")
+            # Second pop at same time must NOT double-fire
+            self.assertEqual(mod.reminder_pop_due(paths, now_ts=now + 66), [])
+
+            # Cancel r2 cleanly
+            c = mod.reminder_cancel(paths, int(r2["id"]))
+            self.assertTrue(c["ok"])
+            self.assertTrue(c["deleted"])
+            self.assertEqual(mod.reminder_list(paths), [])
+
+            # MCP tools include reminder_add, reminder_list, reminder_cancel
+            listed = mod.handle_mcp_request({"jsonrpc": "2.0", "id": 20, "method": "tools/list"}, paths=paths)
+            names = {t["name"] for t in listed["result"]["tools"]}
+            self.assertTrue({"reminder_add", "reminder_list", "reminder_cancel"}.issubset(names))
+
+    def test_mcp_stdio_dispatches_tool_calls_concurrently_without_head_of_line_blocking(self) -> None:
+        import io as _io
+        import time as _time
+        from unittest import mock
+
+        mod = self.mod
+        call_n = {"n": 0}
+
+        def _refresh(*_a, **_kw):
+            call_n["n"] += 1
+            if call_n["n"] > 1:
+                _time.sleep(0.35)
+            return {"ok": True}
+
+        req1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "registry_refresh", "arguments": {}}})
+        req2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "reminder_list", "arguments": {}}})
+        fake_in = _io.StringIO(req1 + "\n" + req2 + "\n")
+        fake_out = _io.StringIO()
+        with mock.patch.object(mod, "refresh_registry", side_effect=_refresh), \
+                mock.patch.object(mod, "reminder_list", return_value=[]), \
+                mock.patch.object(mod.sys, "stdin", fake_in), \
+                mock.patch.object(mod.sys, "stdout", fake_out):
+            mod.run_mcp_stdio()
+        resps = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(resps), 2)
+        self.assertEqual(resps[0]["id"], 2, "Fast reminder_list (id=2) must finish BEFORE slow registry_refresh (id=1)")
+
 
 if __name__ == "__main__":
     unittest.main()

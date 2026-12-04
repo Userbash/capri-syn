@@ -602,6 +602,69 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         })
         self.assertFalse(bridge.upstream_supports_native_vision())
 
+    def test_trim_context_accounts_for_system_prompt_so_kv_anchor_stays_stable(self) -> None:
+        # Reproduces real bug: when system prompt is large (> CONTEXT_TRIM_TARGET),
+        # forgetting sys_msgs in target_budget caused trimming down to 1 turn on EVERY turn.
+        orig_budget = bridge.CONTEXT_BUDGET_TOKENS
+        orig_target = bridge.CONTEXT_TRIM_TARGET
+        orig_max = bridge.MODEL_MAX_CONTEXT
+        bridge._TRIM_ANCHORS.clear()
+        try:
+            bridge.MODEL_MAX_CONTEXT = 65536
+            bridge.CONTEXT_BUDGET_TOKENS = 400
+            bridge.CONTEXT_TRIM_TARGET = 200
+            big_sys = {"role": "system", "content": "System instruction block. " * 220}  # > 200 tokens!
+            msgs: list[dict[str, object]] = [big_sys]
+            for i in range(12):
+                msgs.append({"role": "user", "content": f"User turn {i}: " + ("word " * 18)})
+                msgs.append({"role": "assistant", "content": f"Assistant reply {i}: " + ("reply " * 18)})
+            t1, dropped1 = bridge.trim_messages_for_context({"session_id": "kv-sys", "messages": msgs})
+            self.assertGreater(dropped1, 0)
+            # Must keep multiple recent turns (> 2 non-system messages), not collapse to 1 message!
+            conv1 = [m for m in t1["messages"] if m.get("role") != "system"]
+            self.assertGreaterEqual(len(conv1), 4, f"Expected >=4 conv messages kept, got {len(conv1)}")
+            # Next turn must reuse the EXACT same anchor (0 KV cache shift!)
+            msgs2 = msgs + [{"role": "user", "content": "Short follow-up"}]
+            t2, _ = bridge.trim_messages_for_context({"session_id": "kv-sys", "messages": msgs2})
+            self.assertEqual(t1["messages"][1], t2["messages"][1], "KV anchor must not shift on small follow-up")
+        finally:
+            bridge.CONTEXT_BUDGET_TOKENS = orig_budget
+            bridge.CONTEXT_TRIM_TARGET = orig_target
+            bridge.MODEL_MAX_CONTEXT = orig_max
+            bridge._TRIM_ANCHORS.clear()
+
+    def test_strip_echoed_voice_tags_cleans_history_and_exposes_short_stubs(self) -> None:
+        msgs = [
+            {"role": "system", "content": "You are Capri."},
+            {"role": "user", "content": "[voice: spoken; read aloud.] Привет"},
+            {"role": "assistant", "content": "[voice: Привет, чумба! Всё работает отлично.]"},
+            {"role": "user", "content": "[voice: spoken; read aloud.] Посмотри экран"},
+            {"role": "assistant", "content": "[voice: Да]"},
+            {"role": "user", "content": "[voice: spoken; read aloud.] Что там?"},
+            {"role": "assistant", "content": "[voice: ]"},
+            {"role": "user", "content": "[voice: spoken; read aloud.] Ответь нормально"},
+        ]
+        cleaned, stripped_count = bridge.strip_echoed_voice_tags(msgs)
+        self.assertEqual(stripped_count, 3)
+        # User [voice: ...] prompt must remain untouched
+        self.assertTrue(str(cleaned[1]["content"]).startswith("[voice:"))
+        # Assistant echoed tag must be stripped cleanly
+        self.assertEqual(cleaned[2]["content"], "Привет, чумба! Всё работает отлично.")
+        # Exposed short stubs ("Да" and "") are now caught by strip_degenerate_short_turns
+        final_msgs, degen_dropped = bridge.strip_degenerate_short_turns(cleaned)
+        self.assertEqual(degen_dropped, 2)
+        asst_texts = [m["content"] for m in final_msgs if m.get("role") == "assistant"]
+        self.assertEqual(asst_texts, ["Привет, чумба! Всё работает отлично."])
+
+        # Leading `---\n\n` divider in assistant reply must also be stripped so TTS is never silenced
+        hr_msgs = [
+            {"role": "user", "content": "Скажи что-то"},
+            {"role": "assistant", "content": "---\n\nОтвечаю вслух: всё работает."},
+        ]
+        hr_clean, hr_cnt = bridge.strip_echoed_voice_tags(hr_msgs)
+        self.assertEqual(hr_cnt, 1)
+        self.assertEqual(hr_clean[1]["content"], "Отвечаю вслух: всё работает.")
+
 
 if __name__ == "__main__":
     unittest.main()

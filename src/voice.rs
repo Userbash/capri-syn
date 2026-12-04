@@ -11,9 +11,9 @@ pub const HINT: &str = "[voice: spoken; read aloud. 1-2 short sentences, ~40 wor
 /// Added to her persona while voice is on: how a reply that will be heard is written. Light on
 /// purpose: a stressed word in every sentence sounds like a sales pitch.
 pub const PERSONA: &str = "When a message starts with [voice: ...], your reply is read aloud. Write it for the ear: \
-short sentences, contractions, numbers and names the way you'd say them. If one word carries the point, you may \
-wrap it in *asterisks* and it will be stressed: at most one in a reply, and most replies need none. A dash — is a \
-beat. No lists, headings, emoji or caps for emphasis.";
+short sentences, contractions, numbers and names the way you'd say them. Never echo or wrap your reply in \
+[voice: ...] tags. If one word carries the point, you may wrap it in *asterisks* and it will be stressed: \
+at most one in a reply, and most replies need none. A dash — is a beat. No lists, headings, emoji or caps for emphasis.";
 
 /// Added with `[voice] speak_unprompted`: her replies to what arrives on its own are heard too,
 /// and only their first lines are (`Speech::unprompted`): the first sentence carries it.
@@ -374,6 +374,29 @@ impl Speech {
     }
 }
 
+/// Strip any echoed `[voice: ...]` wrapper from an assistant reply line so TTS never speaks "voice".
+pub fn strip_echoed_voice_prefix(line: &str) -> &str {
+    let s = line.trim();
+    let lower = s.to_ascii_lowercase();
+    if !lower.starts_with("[voice") {
+        return s;
+    }
+    let Some(after_tag) = s.get(6..) else {
+        return s;
+    };
+    if !after_tag.starts_with([':', ' ', ']']) {
+        return s;
+    }
+    if let Some(close) = s.find(']') {
+        let after = s[close + 1..].trim();
+        if !after.is_empty() && !after.ends_with(']') {
+            return after;
+        }
+    }
+    let inner = after_tag.trim_start_matches([':', ' ']).trim();
+    inner.strip_suffix(']').map_or(inner, str::trim)
+}
+
 /// What may be said of `raw`, whether it hit the `---` line, and whether anything of it is
 /// left out (text after the rule, code, a table, a link or a path named, not read). Only
 /// whole lines count for the markers; the last, unfinished line goes in as it is.
@@ -384,8 +407,13 @@ fn speakable(raw: &str, finished: bool) -> (String, bool, bool) {
     let n = lines.len();
     for (i, line) in lines.iter().enumerate() {
         let whole = i + 1 < n || finished;
-        let t = line.trim();
+        let t = strip_echoed_voice_prefix(line);
         if whole && (t == "---" || t == "***" || t == "___") {
+            if out.trim().is_empty() {
+                // Skip leading horizontal rules (some local LLMs open replies with `---\n\n`);
+                // only treat a rule as the spoken/details divider once spoken text has started.
+                continue;
+            }
             left |= lines[i + 1..].iter().any(|l| !l.trim().is_empty());
             return (out, true, left);
         }
@@ -789,5 +817,27 @@ mod tests {
         assert!(!should_emit_thinking_filler(2.0, false, false, false, false), "requires live voice");
         assert!(!should_emit_thinking_filler(2.0, false, true, true, false), "never overlap speech");
         assert!(!should_emit_thinking_filler(2.0, false, true, false, true), "respect quiet/DND");
+    }
+
+    #[test]
+    fn strip_echoed_voice_prefix_removes_brackets_and_tag() {
+        assert_eq!(
+            strip_echoed_voice_prefix("[voice: Привет, чумба! Всё работает.]"),
+            "Привет, чумба! Всё работает."
+        );
+        assert_eq!(
+            strip_echoed_voice_prefix("[voice: spoken; read aloud.] Тест ответа"),
+            "Тест ответа"
+        );
+        assert_eq!(strip_echoed_voice_prefix("[voice: ]"), "");
+        assert_eq!(strip_echoed_voice_prefix("Обычный текст."), "Обычный текст.");
+    }
+
+    #[test]
+    fn leading_horizontal_rule_is_skipped_not_silenced() {
+        let mut sp = Speech::default();
+        let said = sp.feed("---\n\nОтвечаю вслух: всё работает.\n\n---\nПодробности ниже.", true);
+        assert_eq!(said, vec!["Отвечаю вслух: всё работает."]);
+        assert!(sp.partial(), "text after the second --- is still marked partial");
     }
 }

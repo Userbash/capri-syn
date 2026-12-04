@@ -87,6 +87,7 @@ DEFAULTS = {
         "gpu_hot": {"enabled": False, "above_c": 85},
         "calendar": {"enabled": False, "lead_min": 10, "db": ""},   # db: a SQLite calendar (see docs/WATCH.md)
         "screen_alert": {"enabled": False, "cooldown_s": 180},     # local 0-VRAM OCR critical error detector via capri-vision
+        "reminder_due": {"enabled": False, "db_path": ""},         # user reminders/timers from capri-registry memory.db
     },
 }
 
@@ -939,7 +940,57 @@ class ScreenAlert(Source):
         return [Ev("screen_alert", f"screen_alert:{self.host}:{sig}", f"screen error detected: {snippet}")]
 
 
-SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar, ScreenAlert]
+class ReminderSource(Source):
+    """Non-blocking SQLite WAL reminder/timer poller backed by capri-registry memory.db."""
+    name = "reminders"
+    kinds = ("reminder_due",)
+
+    def poll(self, now):
+        import sqlite3
+
+        cfg_ev = self.cfg["event"]["reminder_due"]
+        db_raw = str(cfg_ev.get("db_path") or "").strip()
+        if db_raw:
+            db_path = os.path.expanduser(db_raw)
+        else:
+            xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+            base = xdg_state if xdg_state else os.path.expanduser("~/.local/state")
+            db_path = os.path.join(base, "synaps-avatar", "memory.db")
+        if not os.path.isfile(db_path):
+            return []
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, timeout=2.0)
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, text, due_ts FROM reminders WHERE fired = 0 AND due_ts <= ? ORDER BY due_ts ASC LIMIT 16",
+                (float(now),),
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "UPDATE reminders SET fired = 1, fired_ts = ? WHERE id = ?",
+                    [(float(now), int(r[0])) for r in rows],
+                )
+            conn.commit()
+        except sqlite3.OperationalError:
+            return []
+        except Exception:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
+        return [
+            Ev("reminder_due", f"reminder:{self.host}:{int(r[0])}", f"reminder: {clean(str(r[1]), 200)}")
+            for r in rows
+        ]
+
+
+SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar, ScreenAlert, ReminderSource]
 
 # ─── the watcher: dedupe, bundling, gates, delivery ────────────────────────────────────────
 
@@ -998,19 +1049,35 @@ class Watcher:
 
     # one pass
     def tick(self, now=None, force=False):
+        import concurrent.futures as _cf
+
         now = self.sys.now() if now is None else now
         self._avatar = None
         self.drop_stale(now)   # first: a stale condition that still holds is found again on this pass
+        due = []
         for src in self.sources:
             if not src.active() or (not force and now < src.next_at):
                 continue
             src.next_at = now + src.interval()
+            due.append(src)
+
+        def _poll_one(src):
             try:
-                evs = src.poll(now)
-            except Exception as e:
-                if self._errors.get(src.name) != str(e):   # once per distinct error, not every pass
-                    log(f"{src.name}: {e}")
-                self._errors[src.name] = str(e)
+                return src, src.poll(now), None
+            except Exception as exc:
+                return src, None, exc
+
+        if len(due) > 1:
+            with _cf.ThreadPoolExecutor(max_workers=min(4, len(due))) as pool:
+                outcomes = list(pool.map(_poll_one, due))
+        else:
+            outcomes = [_poll_one(src) for src in due]
+
+        for src, evs, err in outcomes:
+            if err is not None:
+                if self._errors.get(src.name) != str(err):   # once per distinct error, not every pass
+                    log(f"{src.name}: {err}")
+                self._errors[src.name] = str(err)
                 continue
             if self._errors.pop(src.name, None):
                 log(f"{src.name}: reachable again")

@@ -531,6 +531,119 @@ class CapriVisionTests(unittest.TestCase):
         self.assertEqual(calls, ["active", "full"])
         self.assertEqual(out.size, (160, 120))
 
+    def test_load_config_prefers_external_vision_over_local_basalt_by_default_to_protect_kv_cache(self) -> None:
+        fake_local = self.mod.VisionConfig(
+            base_url="http://127.0.0.1:8081/v1",
+            api_key="local-basalt",
+            model="Inkling-2-Mini",
+        )
+        # When external Vision API is configured, default mode must NOT hijack it with local Basalt
+        # (prevents evicting Capri's 44K KV cache on parallel=1 Basalt during screenshot/subtitle calls).
+        env = {
+            "CAPRI_VISION_BASE_URL": "https://vision.example.invalid/v1",
+            "CAPRI_VISION_API_KEY": "test-ext-key",
+            "CAPRI_VISION_MODEL": "vision-ext",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(self.mod, "parse_env_file", return_value={}), \
+                mock.patch.object(self.mod, "discover_local_vision_backend", return_value=fake_local):
+            cfg = self.mod.load_config()
+            self.assertEqual(cfg.base_url, "https://vision.example.invalid/v1")
+            self.assertEqual(cfg.model, "vision-ext")
+
+        # When NO external Vision API is configured, it must still fall back to local Basalt Vision!
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(self.mod, "parse_env_file", return_value={}), \
+                mock.patch.object(self.mod, "discover_local_vision_backend", return_value=fake_local):
+            cfg_fb = self.mod.load_config()
+            self.assertEqual(cfg_fb.base_url, "http://127.0.0.1:8081/v1")
+            self.assertEqual(cfg_fb.model, "Inkling-2-Mini")
+
+    def test_parse_kscreen_monitors_and_select_by_position_or_name(self) -> None:
+        sample = (
+            "Output: 1 DP-3 uuid-1\n"
+            "\tenabled\n\tconnected\n\tpriority 1\n\tGeometry: 0,0 1920x1080\n\tScale: 1.0\n"
+            "Output: 2 HDMI-A-1 uuid-2\n"
+            "\tenabled\n\tconnected\n\tpriority 2\n\tGeometry: 1920,0 1280x1024\n\tScale: 1.0\n"
+        )
+        mons = self.mod.parse_kscreen_outputs(sample)
+        self.assertEqual(len(mons), 2)
+        self.assertEqual(self.mod.select_monitor(mons, "left")["name"], "DP-3")
+        self.assertEqual(self.mod.select_monitor(mons, "right")["name"], "HDMI-A-1")
+        self.assertEqual(self.mod.select_monitor(mons, "primary")["name"], "DP-3")
+        self.assertEqual(self.mod.select_monitor(mons, "HDMI-A-1")["name"], "HDMI-A-1")
+        self.assertEqual(self.mod.select_monitor(mons, "2")["name"], "HDMI-A-1")
+
+        # Crop a combined 3200x1080 desktop image to the right monitor (1920..3200, 0..1024)
+        desktop = Image.new("RGB", (3200, 1080), (10, 10, 10))
+        desktop.paste(Image.new("RGB", (1280, 1024), (200, 40, 50)), (1920, 0))
+        cropped = self.mod.crop_image_to_monitor(desktop, mons, self.mod.select_monitor(mons, "right"))
+        self.assertEqual(cropped.size, (1280, 1024))
+        self.assertEqual(cropped.getpixel((10, 10)), (200, 40, 50))
+
+    def test_capture_generation_ticket_is_monotonic_and_lock_free(self) -> None:
+        t1 = self.mod.next_capture_ticket()
+        self.assertTrue(self.mod.is_capture_ticket_current(t1))
+        t2 = self.mod.next_capture_ticket()
+        self.assertGreater(t2, t1)
+        self.assertFalse(self.mod.is_capture_ticket_current(t1))
+        self.assertTrue(self.mod.is_capture_ticket_current(t2))
+
+    def test_read_document_extracts_docx_txt_and_pdf_and_exposes_mcp_tool(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            docx_path = Path(td) / "spec.docx"
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:r><w:t>Hello Capri</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Second line</w:t></w:r></w:p></w:body></w:document>'
+            )
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr("word/document.xml", xml)
+            res = self.mod.read_document(str(docx_path))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["format"], "docx")
+            self.assertIn("Hello Capri", res["text"])
+            self.assertIn("Second line", res["text"])
+
+            # PDF extraction via pdftotext (mocked subprocess)
+            pdf_path = Path(td) / "report.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            fake_cp = mock.MagicMock(returncode=0, stdout="Page 1 summary text\n", stderr="")
+            with mock.patch.object(self.mod.subprocess, "run", return_value=fake_cp):
+                res_pdf = self.mod.read_document(str(pdf_path))
+            self.assertTrue(res_pdf["ok"])
+            self.assertEqual(res_pdf["format"], "pdf")
+            self.assertIn("Page 1 summary text", res_pdf["text"])
+
+            # MCP tool exposure
+            tool_names = {t["name"] for t in self.mod.MCP_TOOLS}
+            self.assertIn("vision_read_document", tool_names)
+
+    def test_mcp_stdio_dispatches_tool_calls_concurrently_without_head_of_line_blocking(self) -> None:
+        import io as _io
+        import time as _time
+
+        def slow_see(*_a, **_kw):
+            _time.sleep(0.35)
+            return {"ok": True, "text": "slow"}
+
+        req1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vision_see_screen", "arguments": {}}})
+        req2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "vision_status", "arguments": {}}})
+        fake_in = _io.StringIO(req1 + "\n" + req2 + "\n")
+        fake_out = _io.StringIO()
+        with mock.patch.object(self.mod, "prewarm_ocr_async"), \
+                mock.patch.object(self.mod, "see_screen", side_effect=slow_see), \
+                mock.patch.object(self.mod, "vision_status_report", return_value={"ok": True}), \
+                mock.patch.object(self.mod.sys, "stdin", fake_in), \
+                mock.patch.object(self.mod.sys, "stdout", fake_out):
+            self.mod.run_mcp_stdio()
+        resps = [json.loads(ln) for ln in fake_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(resps), 2)
+        self.assertEqual(resps[0]["id"], 2, "Fast vision_status (id=2) must finish BEFORE slow vision_see_screen (id=1)")
+
 
 if __name__ == "__main__":
     unittest.main()

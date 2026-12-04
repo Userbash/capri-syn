@@ -456,15 +456,117 @@ def cap_oversized_tool_results(
     return (out, capped) if capped else (messages, 0)
 
 
+_VOICE_TAG_RE = re.compile(r"^\s*\[voice(?:\s*:\s*|\s+)", re.IGNORECASE)
+_VOICE_PREFIX_ONLY_RE = re.compile(r"^\s*\[voice\b[^\]]*\]\s*", re.IGNORECASE)
+_VOICE_ECHO_PREFIX_ONLY_RE = re.compile(r"^\s*\[voice(?:\s*:\s*|\s+)[^\]]*\]\s*", re.IGNORECASE)
+_TRAILING_ECHO_TAIL_RE = re.compile(r"\s*\]\s*$")
+_LEADING_HR_RE = re.compile(r"^(?:\s*(?:---|\*\*\*|___)\s*\n+)+")
+
+
+def _clean_echoed_voice_text(text: str) -> tuple[str, bool]:
+    """Strip echoed `[voice: ...]` wrappers and leading `---` dividers from assistant replies.
+
+    Three echo shapes seen in the wild:
+      1. Prompt echo:  `[voice: spoken; read aloud.] Actual reply` (prefix only, no closing)
+      2. Wrapped reply: `[voice: Actual reply]` (full tag with closing bracket)
+      3. Partial wrap: `[voice: Actual reply` (prompt echo left unclosed at end of text)
+    Leading `---` dividers are also stripped.
+    """
+    if not text:
+        return text, False
+    cur = text
+    changed = False
+    if _LEADING_HR_RE.match(cur):
+        cur = _LEADING_HR_RE.sub("", cur, count=1)
+        changed = True
+    if "[voice" not in cur.lower():
+        return cur, changed
+    stripped = cur.strip()
+    if not _VOICE_TAG_RE.match(stripped):
+        return cur, changed
+    # Case 3: Prompt echo left UNCLOSED at end of reply — strip only the `[voice: ...` prefix.
+    m_head = _VOICE_ECHO_PREFIX_ONLY_RE.match(stripped)
+    if m_head and m_head.end() < len(stripped):
+        rest = stripped[m_head.end():].strip()
+        if rest and not rest.endswith("]"):
+            return rest, True
+        # Also handle case where prefix is the whole text with no closing bracket.
+        m_open = re.match(r"^\s*\[voice(?:\s*:\s*|\s+)(.*?)\s*$", stripped, re.IGNORECASE | re.DOTALL)
+        if m_open:
+            inner = m_open.group(1).strip()
+            if inner and not inner.endswith("]"):
+                return inner, True
+            if inner and inner.endswith("]"):
+                inner = inner[:-1].strip()
+                if inner:
+                    return inner, True
+    # Case 1: Model echoed the prompt prefix `[voice: spoken; ...] Actual reply`
+    m_pref = _VOICE_PREFIX_ONLY_RE.match(stripped)
+    if m_pref and m_pref.end() < len(stripped):
+        rest = stripped[m_pref.end():].strip()
+        if rest and not rest.endswith("]"):
+            return rest, True
+    # Case 2: Model wrapped its own reply inside `[voice: Actual reply]`
+    inner = _VOICE_TAG_RE.sub("", stripped, count=1).strip()
+    if inner.endswith("]"):
+        inner = inner[:-1].strip()
+    if inner and inner != stripped:
+        return inner, True
+    return stripped, changed
+
+
+def strip_echoed_voice_tags(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove echoed `[voice: ...]` prefixes from historical assistant messages to break imitation loops."""
+    changed = 0
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            out.append(m)
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            new_c, hit = _clean_echoed_voice_text(c)
+            if hit:
+                nm = dict(m)
+                nm["content"] = new_c
+                out.append(nm)
+                changed += 1
+                continue
+        elif isinstance(c, list):
+            new_parts: list[Any] = []
+            part_hit = False
+            for p in c:
+                if isinstance(p, dict) and p.get("type") in ("text", "input_text") and isinstance(p.get("text"), str):
+                    new_t, hit = _clean_echoed_voice_text(p["text"])
+                    if hit:
+                        np_item = dict(p)
+                        np_item["text"] = new_t
+                        new_parts.append(np_item)
+                        part_hit = True
+                        continue
+                new_parts.append(p)
+            if part_hit:
+                nm = dict(m)
+                nm["content"] = new_parts
+                out.append(nm)
+                changed += 1
+                continue
+        out.append(m)
+    return (out, changed) if changed else (messages, 0)
+
+
 def strip_degenerate_short_turns(
     messages: list[dict[str, Any]],
     max_short_chars: int = 6,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Break 1-6 char assistant premature-EOS degeneration loops in 2-bit quantized local LLMs.
+    """Break 0-6 char assistant premature-EOS degeneration loops in quantized local LLMs.
 
     If conversation history accumulates >= 2 text-only assistant turns of length <= `max_short_chars`
-    (e.g. single letters or 1-word stubs like "Ну", "Да.", "Ага."), drop those broken assistant turns
-    (and their paired user prompt) before forwarding so the model does not few-shot imitate them.
+    (e.g. single letters, empty voice-tag stubs, or 1-word stubs like "Ну", "Да.", "Ага."), drop those
+    broken assistant turns (and their paired user prompt) before forwarding so the model does not
+    few-shot imitate them.
     """
     short_indices: list[int] = []
     for idx, m in enumerate(messages):
@@ -473,7 +575,7 @@ def strip_degenerate_short_turns(
         if m.get("tool_calls"):
             continue
         txt = _msg_plain_text(m)
-        if 0 < len(txt) <= max_short_chars:
+        if len(txt) <= max_short_chars:
             short_indices.append(idx)
     if len(short_indices) < 2:
         return messages, 0
@@ -489,7 +591,7 @@ def strip_degenerate_short_turns(
 
 _RECOVERY_HINT = (
     "\n[IMPORTANT: Always reply in 1-2 complete, natural sentences. "
-    "Never output single letters or 1-word stubs.]"
+    "Never output single letters, 1-word stubs, or wrap replies in [voice: ...] tags.]"
 )
 
 
@@ -537,11 +639,15 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
     if not isinstance(msgs, list) or len(msgs) <= 2:
         return payload, 0
 
+    sys_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+    conv_msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))]
+
     tools_cost = _estimate_tokens(payload.get("tools", [])) if payload.get("tools") else 0
+    sys_cost = tools_cost + _estimate_tokens(sys_msgs)
     if budget_tokens is None:
         hard_cap = max(CONTEXT_BUDGET_TOKENS, MODEL_MAX_CONTEXT - ANSWER_HEADROOM)
-        effective_budget = min(hard_cap, tools_cost + CONTEXT_BUDGET_TOKENS)
-        target_budget = min(effective_budget, tools_cost + CONTEXT_TRIM_TARGET)
+        effective_budget = min(hard_cap, sys_cost + CONTEXT_BUDGET_TOKENS)
+        target_budget = min(effective_budget, sys_cost + CONTEXT_TRIM_TARGET)
     else:
         effective_budget = budget_tokens
         target_budget = min(budget_tokens, CONTEXT_TRIM_TARGET) if budget_tokens >= CONTEXT_BUDGET_TOKENS else budget_tokens
@@ -550,13 +656,10 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
     if total_cost <= effective_budget:
         return payload, 0
 
-    sys_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
-    conv_msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))]
     groups = _group_turns(conv_msgs)
     if len(groups) <= 1:
         return payload, 0
 
-    sys_cost = tools_cost + _estimate_tokens(sys_msgs)
     group_costs = [_estimate_tokens(g) for g in groups]
 
     # KV-cache-friendly per-session hysteresis: if we already trimmed earlier for this session
@@ -822,10 +925,12 @@ def make_handler(
                             parsed["model"] = resolve_raw_model(parsed["model"], upstream)
                         if FORCE_REASONING_EFFORT and self.path.startswith("/v1/chat/completions"):
                             parsed["reasoning_effort"] = FORCE_REASONING_EFFORT
-                        # Stabilize KV-cache prefix reuse on Basalt (parallel=1) via deterministic session_id + cache_prompt.
+                        # Stabilize KV-cache prefix reuse on Basalt (parallel=1) via deterministic session_id + cache_prompt,
+                        # while respecting explicit ephemeral callers (`cache_prompt: false`).
                         if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/completions"):
-                            parsed.setdefault("session_id", derive_session_id(parsed, self.headers))
-                            parsed.setdefault("cache_prompt", True)
+                            if parsed.get("cache_prompt") is not False:
+                                parsed.setdefault("session_id", derive_session_id(parsed, self.headers))
+                                parsed.setdefault("cache_prompt", True)
                         # If Basalt's active model has native vision (e.g. Inkling 2 Mini), pass images
                         # straight through; otherwise resolve via external Vision middleware BEFORE INFERENCE_LOCK.
                         if not upstream_supports_native_vision(upstream):
@@ -837,6 +942,10 @@ def make_handler(
                             if tool_capped:
                                 parsed["messages"] = capped_msgs
                                 self.log_message("kv guard: capped %d oversized tool output(s)", tool_capped)
+                            voice_cleaned, voice_stripped = strip_echoed_voice_tags(parsed["messages"])
+                            if voice_stripped:
+                                parsed["messages"] = voice_cleaned
+                                self.log_message("voice guard: stripped %d echoed [voice:] assistant prefix(es)", voice_stripped)
                             cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
                             if degen_dropped:
                                 parsed["messages"] = cleaned_msgs

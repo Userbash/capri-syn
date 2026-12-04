@@ -395,6 +395,79 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertEqual(asst_texts, ["Привет, чумба! Всё отлично."])
         self.assertEqual(cleaned[-1]["content"], "Ответь нормально!")
 
+    def test_derive_session_id_is_stable_for_same_system_prompt_and_honors_header(self) -> None:
+        p1 = {
+            "messages": [
+                {"role": "system", "content": "You are Capri, local Russian assistant."},
+                {"role": "user", "content": "Привет"},
+            ]
+        }
+        p2 = {
+            "messages": [
+                {"role": "system", "content": "You are Capri, local Russian assistant."},
+                {"role": "user", "content": "Как дела?"},
+                {"role": "assistant", "content": "Норм!"},
+            ]
+        }
+        sid1 = bridge.derive_session_id(p1, {})
+        sid2 = bridge.derive_session_id(p2, {})
+        self.assertEqual(sid1, sid2, "Same system prompt must yield identical session_id for KV prefix reuse")
+        self.assertTrue(sid1.startswith("capri-kv-"))
+
+        # Explicit X-Session-Id header takes precedence
+        sid_hdr = bridge.derive_session_id(p1, {"X-Session-Id": "custom-sess-42"})
+        self.assertEqual(sid_hdr, "custom-sess-42")
+
+    def test_bridge_injects_session_id_and_cache_prompt_over_keepalive_pool(self) -> None:
+        captured: list[dict[str, object]] = []
+
+        class MockBasalt(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                captured.append(json.loads(raw.decode("utf-8")))
+                out = json.dumps({"id": "cmpl-1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        up = http.server.HTTPServer(("127.0.0.1", 0), MockBasalt)
+        up_port = up.server_address[1]
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+
+        br = bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.make_handler(f"http://127.0.0.1:{up_port}"))
+        br_port = br.server_address[1]
+        threading.Thread(target=br.serve_forever, daemon=True).start()
+
+        try:
+            body = json.dumps({
+                "model": "test-model",
+                "messages": [
+                    {"role": "system", "content": "Stable system prompt"},
+                    {"role": "user", "content": "Hello"},
+                ],
+            }).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", br_port, timeout=5.0)
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            resp.read()
+            conn.close()
+        finally:
+            br.shutdown()
+            br.server_close()
+            up.shutdown()
+            up.server_close()
+
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(str(captured[0].get("session_id", "")).startswith("capri-kv-"))
+        self.assertIs(captured[0].get("cache_prompt"), True)
+
 
 if __name__ == "__main__":
     unittest.main()

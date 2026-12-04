@@ -22,7 +22,7 @@ Usage:
   capri-pc media [status|play-pause|play|pause|next|prev|stop]
   capri-pc open <app|url|path>                  Open an app alias, Flatpak ID, URL, or file/folder
   capri-pc screenshot [full|active]             Save screenshot and copy to Wayland clipboard
-  capri-pc see [full|active|burst|file <path>] [prompt...]  Analyze screen/window/burst/image via capri-vision
+  capri-pc see [fast|smart|full|active|burst|file <path>|status] [prompt...]  Analyze screen/window/burst/image via capri-vision
   capri-pc clipboard [get|set <text>]           Read or write Wayland clipboard
   capri-pc notify <title> [body]                Send a desktop notification
   capri-pc display [list]                       Show connected displays and modes

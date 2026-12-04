@@ -557,6 +557,126 @@ def register_mcp_server(
     return {"ok": True, "dry_run": False, "name": name, "entry": entry, "target": str(mcp_json_path)}
 
 
+# ---------------------------------------------------------------------------
+# Persistent SQLite FTS5 BM25 Long-Term User Fact Memory (0 VRAM, WAL, 0600)
+# ---------------------------------------------------------------------------
+
+def _memory_db_path(paths: RegistryPaths) -> Path:
+    return paths.db_path.parent / "memory.db"
+
+
+def _open_memory_db(paths: RegistryPaths) -> sqlite3.Connection:
+    mem_path = _memory_db_path(paths)
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(mem_path), timeout=5.0)
+    try:
+        os.chmod(mem_path, 0o600)
+    except OSError:
+        pass
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS facts (
+            key TEXT PRIMARY KEY,
+            fact TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+            key, fact, tags,
+            content='facts', content_rowid='rowid',
+            tokenize='unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS facts_ai AFTER INSERT ON facts BEGIN
+            INSERT INTO facts_fts(rowid, key, fact, tags) VALUES (new.rowid, new.key, new.fact, new.tags);
+        END;
+        CREATE TRIGGER IF NOT EXISTS facts_ad AFTER DELETE ON facts BEGIN
+            INSERT INTO facts_fts(facts_fts, rowid, key, fact, tags) VALUES('delete', old.rowid, old.key, old.fact, old.tags);
+        END;
+        CREATE TRIGGER IF NOT EXISTS facts_au AFTER UPDATE ON facts BEGIN
+            INSERT INTO facts_fts(facts_fts, rowid, key, fact, tags) VALUES('delete', old.rowid, old.key, old.fact, old.tags);
+            INSERT INTO facts_fts(rowid, key, fact, tags) VALUES (new.rowid, new.key, new.fact, new.tags);
+        END;
+        """
+    )
+    return conn
+
+
+def memory_remember(paths: RegistryPaths, key: str, fact: str, tags: str = "") -> dict[str, Any]:
+    """Persist or update a durable user/project fact in SQLite FTS5 memory."""
+    clean_key = re.sub(r"[^A-Za-z0-9._:-]+", "_", key.strip())[:80]
+    clean_fact = fact.strip()[:4000]
+    clean_tags = tags.strip()[:256]
+    if not clean_key or not clean_fact:
+        return {"ok": False, "error": "Both key and fact must be non-empty"}
+    conn = _open_memory_db(paths)
+    try:
+        now = time.time()
+        conn.execute(
+            """
+            INSERT INTO facts(key, fact, tags, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET fact=excluded.fact, tags=excluded.tags, updated_at=excluded.updated_at
+            """,
+            (clean_key, clean_fact, clean_tags, now),
+        )
+        conn.commit()
+        return {"ok": True, "key": clean_key, "tags": clean_tags, "updated_at": now}
+    finally:
+        conn.close()
+
+
+def memory_recall(paths: RegistryPaths, query: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Retrieve durable user facts ranked by SQLite FTS5 BM25 (supports RU + EN)."""
+    q = query.strip()
+    lim = max(1, min(int(limit), 50))
+    if not _memory_db_path(paths).exists():
+        return []
+    conn = _open_memory_db(paths)
+    try:
+        if not q:
+            rows = conn.execute(
+                "SELECT key, fact, tags, updated_at, 0.0 FROM facts ORDER BY updated_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        else:
+            tokens = [t for t in re.findall(r"[A-Za-zА-Яа-яЁё0-9_]+", q) if len(t) >= 2]
+            if not tokens:
+                return []
+            fts_q = " OR ".join(f'"{t}"*' for t in tokens[:12])
+            rows = conn.execute(
+                """
+                SELECT f.key, f.fact, f.tags, f.updated_at, bm25(facts_fts) AS score
+                FROM facts_fts
+                JOIN facts f ON f.rowid = facts_fts.rowid
+                WHERE facts_fts MATCH ?
+                ORDER BY score ASC, f.updated_at DESC
+                LIMIT ?
+                """,
+                (fts_q, lim),
+            ).fetchall()
+        return [
+            {"key": r[0], "fact": r[1], "tags": r[2], "updated_at": r[3], "score": round(float(r[4]), 4)}
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def memory_forget(paths: RegistryPaths, key: str) -> dict[str, Any]:
+    """Delete a durable fact by exact key from SQLite FTS5 memory."""
+    clean_key = re.sub(r"[^A-Za-z0-9._:-]+", "_", key.strip())[:80]
+    if not clean_key or not _memory_db_path(paths).exists():
+        return {"ok": True, "key": clean_key, "deleted": False}
+    conn = _open_memory_db(paths)
+    try:
+        cur = conn.execute("DELETE FROM facts WHERE key = ?", (clean_key,))
+        conn.commit()
+        return {"ok": True, "key": clean_key, "deleted": cur.rowcount > 0}
+    finally:
+        conn.close()
+
+
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "registry_search",
@@ -609,6 +729,45 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "memory_remember",
+        "description": "Persist a durable user or project fact across sessions in local SQLite FTS5 memory (0 VRAM).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Short unique identifier for the fact."},
+                "fact": {"type": "string", "description": "Concise fact text to remember."},
+                "tags": {"type": "string", "description": "Optional comma-separated tags.", "default": ""},
+            },
+            "required": ["key", "fact"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_recall",
+        "description": "Search durable user/project facts across sessions using SQLite FTS5 BM25 (RU + EN, <5 ms).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords (or empty for most recent facts)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "memory_forget",
+        "description": "Delete a durable fact by exact key from local SQLite FTS5 memory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Exact fact key to delete."},
+            },
+            "required": ["key"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -649,6 +808,13 @@ def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) 
                 out = verify_registry(p)
             elif name == "registry_read_skill":
                 out = read_skill_content(p, str(args.get("name", "")))
+            elif name == "memory_remember":
+                out = memory_remember(p, str(args.get("key", "")), str(args.get("fact", "")), str(args.get("tags", "")))
+            elif name == "memory_recall":
+                res = memory_recall(p, str(args.get("query", "")), limit=int(args.get("limit", 10)))
+                out = {"ok": True, "count": len(res), "results": res}
+            elif name == "memory_forget":
+                out = memory_forget(p, str(args.get("key", "")))
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
             return {
@@ -718,6 +884,18 @@ def main(argv: list[str] | None = None) -> int:
     p_reg.add_argument("args", nargs="*")
     p_reg.add_argument("--apply", action="store_true")
 
+    p_rem = sub.add_parser("remember", help="Persist a durable user/project fact in FTS5 memory")
+    p_rem.add_argument("key")
+    p_rem.add_argument("fact")
+    p_rem.add_argument("--tags", default="")
+
+    p_rec = sub.add_parser("recall", help="Recall durable facts via FTS5 BM25 search")
+    p_rec.add_argument("query", nargs="?", default="")
+    p_rec.add_argument("--limit", type=int, default=10)
+
+    p_fgt = sub.add_parser("forget", help="Delete a durable fact by key")
+    p_fgt.add_argument("key")
+
     args = ap.parse_args(argv)
     if args.cmd == "mcp":
         return run_mcp_stdio()
@@ -744,6 +922,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp-register":
         target = paths.mcp_json_files[0]
         res = register_mcp_server(target, args.name, args.command, args.args, apply=args.apply)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "remember":
+        res = memory_remember(paths, args.key, args.fact, tags=args.tags)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "recall":
+        res = memory_recall(paths, args.query, limit=args.limit)
+        print(json.dumps({"ok": True, "count": len(res), "results": res}, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "forget":
+        res = memory_forget(paths, args.key)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
     return 2

@@ -730,16 +730,95 @@ class Endpointer:
 
 DANGLE_S = 1.5                 # more silence after words that dangle
 DANGLING = set('''and but or so because cause if then that which who when while with to of for the a an my your his
-her its their this is are was like about on in at from into um uh er hmm well also plus maybe'''.split())
+her its their this is are was like about on in at from into um uh er hmm well also plus maybe
+ну короче типа кстати значит например если чтобы чтоб когда хотя но а и или что как где почему
+подожди погоди секунду минутку слушай смотри просто вот это эм мм хм потому так для про без
+при под над перед после через между около есть'''.split())
 
 
 def dangles(text):
-    """The words so far stop mid-thought: a dangling last word, or a comma, dash or ellipsis."""
+    """The words so far stop mid-thought: a dangling EN/RU last word, or a comma, dash or ellipsis."""
     t = text.strip()
     if re.search(r'(,|…|\.\.\.|-|—)$', t):
         return True
     w = re.sub(r"[^a-zа-яё' ]", ' ', t.lower()).split()
     return bool(w) and w[-1] in DANGLING
+
+
+class SpeechTurnQueue:
+    """Thread-safe bounded FIFO queue for user utterances spoken while Capri is still replying.
+
+    Prevents self-interruption (`barge-in`) by buffering up to `maxlen` non-echo turns and
+    flushing them in order once TTS playback completes.
+    """
+
+    def __init__(self, maxlen: int = 3) -> None:
+        self._q: collections.deque[dict[str, object]] = collections.deque(maxlen=max(1, int(maxlen)))
+        self._lock = threading.Lock()
+
+    def enqueue(self, item: dict[str, object]) -> bool:
+        text = str(item.get('text') or '').strip()
+        if not text:
+            return False
+        with self._lock:
+            self._q.append(item)
+            return True
+
+    def drain(self) -> list[dict[str, object]]:
+        with self._lock:
+            items = list(self._q)
+            self._q.clear()
+            return items
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._q)
+
+
+class SmartTurnEou:
+    """Optional CPU-only ONNX end-of-utterance predictor (Pipecat Smart Turn v3 compatible, 0 VRAM).
+
+    Fails open (returns None) when the ONNX model file is not present or inference raises,
+    so standard Silero VAD + `dangles()` endpointing keeps running without interruption.
+    """
+
+    MAX_SAMPLES = 16000 * 8
+
+    def __init__(self, session) -> None:
+        self._sess = session
+        inputs = session.get_inputs()
+        self._in_name = inputs[0].name if inputs else 'input_features'
+
+    @classmethod
+    def load(cls, model_path: str | None = None) -> 'SmartTurnEou | None':
+        path = model_path or os.environ.get('CAPRI_VOICE_SMART_TURN_MODEL') or str(
+            Path.home() / '.local' / 'share' / 'capri-voice' / 'models' / 'smart-turn-v3.2-cpu.onnx'
+        )
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(path, sess_options=opts, providers=['CPUExecutionProvider'])
+            return cls(sess)
+        except Exception as e:
+            log(f'eou: SmartTurnEou unavailable ({e})')
+            return None
+
+    def predict_complete(self, pcm_16k: np.ndarray) -> float | None:
+        """Return probability in [0.0, 1.0] that the user's utterance is semantically complete."""
+        if pcm_16k is None or len(pcm_16k) == 0:
+            return None
+        try:
+            clipped = np.asarray(pcm_16k[-self.MAX_SAMPLES:], dtype=np.float32)
+            batch = clipped.reshape(1, -1)
+            out = self._sess.run(None, {self._in_name: batch})
+            val = float(np.asarray(out[0]).reshape(-1)[0])
+            return float(np.clip(val, 0.0, 1.0))
+        except Exception:
+            return None
 
 
 def speech_span(probs, mode='hold'):
@@ -1880,6 +1959,30 @@ def close_to(a, b):
     return len(a) == len(b) and all(abs(x - y) <= 1 for x, y in zip(a, b))
 
 
+def _reap_proc(proc: subprocess.Popen | None, timeout: float = 1.0) -> None:
+    """Terminate, reap, and close standard pipes of a child process without leaving zombies."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout)
+        else:
+            proc.wait(timeout=0.0)
+    except Exception:
+        pass
+    for stream in (getattr(proc, 'stdin', None), getattr(proc, 'stdout', None), getattr(proc, 'stderr', None)):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 class Media:
     """Other audio while she listens or speaks: MPRIS pause (then play, only the ones she paused
     and that are still paused), or a duck: every eligible stream's channels at x0.5 raw (-18 dB),
@@ -1994,6 +2097,11 @@ class Media:
                         log(f'media: stream {idx} was changed while ducked: left as he set it')
             self._save()
             log('media: released', json.dumps(h))
+            idle_watch = None
+            if (self.held or {}).get('mode') != 'duck' and not self.vanished and self.watch is not None:
+                idle_watch, self.watch = self.watch, None
+        if idle_watch is not None:
+            _reap_proc(idle_watch, timeout=0.5)
 
     # -- the watcher: streams that start, uncork or die while ducked; ones that come back after
     def _watch(self):
@@ -2006,19 +2114,25 @@ class Media:
 
     def _watch_loop(self, p):
         rx = re.compile(r"Event '(new|change|remove)' on sink-input #(\d+)")
-        for line in p.stdout:
-            m = rx.search(line)
-            if m:
-                try:
-                    self._event(m.group(1), m.group(2))
-                except Exception as e:
-                    log('media: watch:', e)
+        try:
+            for line in p.stdout:
+                m = rx.search(line)
+                if m:
+                    try:
+                        self._event(m.group(1), m.group(2))
+                    except Exception as e:
+                        log('media: watch:', e)
+                with self.lk:
+                    self.vanished = [v for v in self.vanished if time.time() - v['t'] < VANISHED_S]
+                    if (self.held or {}).get('mode') != 'duck' and not self.vanished:
+                        if self.watch is p:
+                            self.watch = None
+                        return
+        finally:
             with self.lk:
-                self.vanished = [v for v in self.vanished if time.time() - v['t'] < VANISHED_S]
-                if (self.held or {}).get('mode') != 'duck' and not self.vanished:
+                if self.watch is p:
                     self.watch = None
-                    p.terminate()
-                    return
+            _reap_proc(p, timeout=0.5)
 
     def _event(self, kind, idx):
         if os.environ.get('CAPRI_VOICE_DEBUG'):
@@ -2498,22 +2612,24 @@ class Voice:
         cur['source'] = src
         sub = subprocess.Popen(['pactl', 'subscribe'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         cur['watch'] = sub
-        for line in sub.stdout:
-            if p.poll() is not None:
-                break
-            if f"on source-output #{idx}" in line or "'remove' on source #" in line:
-                o = next((x for x in pactl_json('source-outputs') or [] if str(x.get('index')) == idx), None)
-                if o is None:
+        try:
+            for line in sub.stdout:
+                if p.poll() is not None:
                     break
-                if o.get('source') != src:
-                    log(f'mic: watchdog: our stream moved (source {src} -> {o.get("source")}): killed, nothing kept')
-                    cur['moved'] = True
-                    if not hf:
-                        self.cancelled = True
-                        cur.setdefault('refused', 'MIC LOST · ITS SOURCE CHANGED')
-                    p.kill()
-                    break
-        sub.terminate()
+                if f"on source-output #{idx}" in line or "'remove' on source #" in line:
+                    o = next((x for x in pactl_json('source-outputs') or [] if str(x.get('index')) == idx), None)
+                    if o is None:
+                        break
+                    if o.get('source') != src:
+                        log(f'mic: watchdog: our stream moved (source {src} -> {o.get("source")}): killed, nothing kept')
+                        cur['moved'] = True
+                        if not hf:
+                            self.cancelled = True
+                            cur.setdefault('refused', 'MIC LOST · ITS SOURCE CHANGED')
+                        p.kill()
+                        break
+        finally:
+            _reap_proc(sub, timeout=0.5)
 
     def _watch_calls(self, call):
         """While a hands-off stream is open, a capture that appears re-checks for a call (no polling).
@@ -2532,12 +2648,15 @@ class Voice:
         sub = subprocess.Popen(['pactl', 'subscribe'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
         def watch():
-            for line in sub.stdout:
-                if "'new' on source-output" in line or "'change' on source-output" in line:
-                    if check():
-                        return
-                    if "'new'" in line:
-                        threading.Timer(0.3, check).start()
+            try:
+                for line in sub.stdout:
+                    if "'new' on source-output" in line or "'change' on source-output" in line:
+                        if check():
+                            return
+                        if "'new'" in line:
+                            threading.Timer(0.3, check).start()
+            finally:
+                _reap_proc(sub, timeout=0.5)
         threading.Thread(target=watch, daemon=True).start()
         return sub
 
@@ -2853,13 +2972,9 @@ class Voice:
                 + (', the phrase cut from its first words' if go['cut'] else '') + ')')
             return self._hf_loop(p, VadStream(self.vad), float(np.clip(silence_s, 0.5, 5.0)), cur,
                                  seed=seed[:len(seed) // 2 * 2], cut_first=go['cut'], calls=(sub, call), phrase_s=go.get('phrase_s'))
-        sub.terminate()
-        p.terminate()
-        try:
-            p.wait(1)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
+        _reap_proc(sub, timeout=0.5)
+        _reap_proc(cur.get('watch'), timeout=0.5)
+        _reap_proc(p, timeout=1.0)
         cancelled = self.cancelled
         self.rec = None
         cur['t_mic_closed'] = now_ms()
@@ -2881,6 +2996,10 @@ class Voice:
         fd = p.stdout.fileno()
         opened, last_lvl, last_lock, seen = seed is not None, 0.0, now_ms(), 0
         echo, observe = cur['echo'], cur['echo'] == 'headphones'
+        queue_mode = (echo == 'queue') or os.environ.get('CAPRI_VOICE_QUEUE_WHILE_SPEAKING', '0') == '1'
+        if queue_mode:
+            observe = False
+        turn_q = SpeechTurnQueue(maxlen=3)
         tb = bytearray()                     # this turn's audio: frame k of vs.p = tb[k*1024:(k+1)*1024]
         new_ep = lambda: Endpointer(silence_s, max_s=HF_TURN_S, wait_s=1e9, min_frames=MIN_FRAMES['hands-free'])
         ep, dr, bi = new_ep(), None, []
@@ -2956,6 +3075,10 @@ class Voice:
                         self.emit(ev='heard', text='', why='PHRASE ONLY', ms=self._ms(c))
                         return
                     text = x
+                if queue_mode and (self.player is not None or bool(self.play_q) or bool(self.say_q)):
+                    if turn_q.enqueue({'text': text, 'speech_ms': d.get('speech_ms', 0), 'clip_s': d.get('clip_s', 0), 'c': c}):
+                        log(f'heard: queued while speaking ({len(text)} chars, queue={len(turn_q)})')
+                    return
                 self._sent(text, d.get('speech_ms', 0), d.get('clip_s', 0), c)
             threading.Thread(target=out, daemon=True).start()
 
@@ -3064,10 +3187,13 @@ class Voice:
                     ring.clear()
             if echo == 'speakers' and (replying or time.time() < quiet_until):
                 continue                      # half-duplex: deaf while she speaks
+            if queue_mode and not replying and len(turn_q):
+                for queued in turn_q.drain():
+                    self._sent(queued['text'], queued['speech_ms'], queued['clip_s'], queued['c'])
             tb += chunk
             vs.feed(chunk)
             for q in vs.p[seen:]:
-                if replying and echo == 'headphones' and not observe:
+                if replying and echo == 'headphones' and not queue_mode and not observe:
                     bi = (bi + [q])[-BARGE_OF:]
                     if sum(v >= BARGE_P for v in bi) >= BARGE_N:
                         bi = []
@@ -3105,13 +3231,9 @@ class Voice:
                     first['k0'] = max(0, first['k0'] - k)    # trimmed past it: the phrase's audio is gone (as reset_turn)
                 seen = len(vs.p)
                 ep, dr = new_ep(), None        # (its frame count too: the turn cap counts from speech)
-        sub.terminate()
-        p.terminate()
-        try:
-            p.wait(1)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
+        _reap_proc(sub, timeout=0.5)
+        _reap_proc(cur.get('watch'), timeout=0.5)
+        _reap_proc(p, timeout=1.0)
         cancelled = self.cancelled
         self.rec = None
         cur['t_mic_closed'] = now_ms()
@@ -3184,14 +3306,8 @@ class Voice:
                 last_lvl = t
                 x = np.frombuffer(chunk[:len(chunk) // 2 * 2], np.int16).astype(np.float32) / 32768.0
                 self.emit(ev='level', v=round(min(1.0, float(np.sqrt(np.mean(x * x))) * 8), 3) if len(x) else 0.0)
-        p.terminate()
-        try:
-            p.wait(1)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-        if cur.get('watch'):
-            cur['watch'].terminate()
+        _reap_proc(p, timeout=1.0)
+        _reap_proc(cur.get('watch'), timeout=0.5)
         # This capture's clip and fate, taken before self.rec is cleared (a new capture may start
         # right after and reset them).
         buf, cancelled = self.rec_buf, self.cancelled or cur.get('moved')
@@ -3533,6 +3649,7 @@ class Voice:
         elif op == 'filler':
             if not WIN and self.playing is None and not self.gate.now_why(True):
                 def _play_filler():
+                    p = None
                     try:
                         pcm_f, _ = self.tts.get_filler(msg.get('idx'))
                         if len(pcm_f):
@@ -3543,12 +3660,15 @@ class Voice:
                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             )
                             p.communicate(input=raw, timeout=2.5)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log(f'filler: playback skipped ({e})')
+                    finally:
+                        _reap_proc(p, timeout=0.5)
                 threading.Thread(target=_play_filler, name='voice-filler', daemon=True).start()
         elif op == 'sfx':
             if not WIN and msg.get('name') == 'teleport':
                 def _play_sfx():
+                    p = None
                     try:
                         pcm = (synthesize_teleport_sfx(TTS_RATE) * 32767.0).astype(np.int16).tobytes()
                         p = subprocess.Popen(
@@ -3556,13 +3676,16 @@ class Voice:
                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         )
                         p.communicate(input=pcm, timeout=1.5)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log(f'sfx: playback skipped ({e})')
+                    finally:
+                        _reap_proc(p, timeout=0.5)
                 threading.Thread(target=_play_sfx, name='teleport-sfx', daemon=True).start()
         elif op == 'bpm-probe':
             if not WIN and not getattr(self, '_bpm_probing', False):
                 self._bpm_probing = True
                 def _probe_bpm():
+                    p = None
                     try:
                         sr = 16000
                         nbytes = sr * 2 * 3  # 3 seconds mono s16le
@@ -3570,22 +3693,18 @@ class Voice:
                             ['parec', '--device=@DEFAULT_MONITOR@', f'--rate={sr}', '--channels=1', '--format=s16le', '--latency-msec=40'],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                         )
-                        try:
-                            raw = p.stdout.read(nbytes) if p.stdout else b''
-                        finally:
-                            p.terminate()
-                            try:
-                                p.wait(timeout=1.0)
-                            except subprocess.TimeoutExpired:
-                                p.kill()
+                        raw = p.stdout.read(nbytes) if p.stdout else b''
+                        _reap_proc(p, timeout=1.0)
+                        p = None
                         if len(raw) >= sr * 2 * 2:
                             pcm = np.frombuffer(raw[:len(raw) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768.0
                             bpm = estimate_bpm(pcm, sr=sr)
                             if bpm is not None:
                                 self.emit(ev='music-bpm', bpm=float(bpm))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log(f'bpm-probe: skipped ({e})')
                     finally:
+                        _reap_proc(p, timeout=0.5)
                         self._bpm_probing = False
                 threading.Thread(target=_probe_bpm, name='bpm-probe', daemon=True).start()
         elif op == 'stats':

@@ -1121,6 +1121,106 @@ class RussianNaturalTts(unittest.TestCase):
         self.assertIn("баз+альт", out.lower())
         self.assertIn("син+апс", out.lower())
 
+    def test_reap_proc_terminates_closes_pipes_and_kills_on_timeout(self):
+        # Safe on None
+        CV._reap_proc(None)
+
+        # Normal terminate + wait + close pipes
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        CV._reap_proc(proc, timeout=0.5)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=0.5)
+        proc.kill.assert_not_called()
+        proc.stdout.close.assert_called_once()
+        proc.stdin.close.assert_called_once()
+
+        # Timeout escalates to kill + reap
+        stuck = mock.MagicMock()
+        stuck.poll.return_value = None
+        stuck.wait.side_effect = [CV.subprocess.TimeoutExpired(cmd="pactl", timeout=0.2), -9]
+        CV._reap_proc(stuck, timeout=0.2)
+        stuck.terminate.assert_called_once()
+        stuck.kill.assert_called_once()
+        self.assertEqual(stuck.wait.call_count, 2)
+
+    def test_media_release_stops_idle_pactl_watcher_and_eof_clears_slot(self):
+        m = CV.Media.__new__(CV.Media)
+        m.lk = CV.threading.Lock()
+        m.held = {'mode': 'duck', 'streams': {}, 'call': None}
+        m.vanished = []
+        fake_watch = mock.MagicMock()
+        fake_watch.poll.return_value = None
+        fake_watch.stdout = iter([])
+        m.watch = fake_watch
+        m._save = lambda: None
+
+        with mock.patch.object(CV, 'sink_inputs', return_value=[]):
+            m.release()
+
+        self.assertIsNone(m.watch, "Media.release() must stop idle pactl subscribe when no streams vanished")
+        fake_watch.terminate.assert_called_once()
+
+        # Unexpected EOF (e.g. PipeWire restart) must clear self.watch and reap process
+        eof_proc = mock.MagicMock()
+        eof_proc.poll.return_value = 1
+        eof_proc.stdout = iter([])
+        m.watch = eof_proc
+        m._watch_loop(eof_proc)
+        self.assertIsNone(m.watch, "Media._watch_loop must clear self.watch on EOF so watcher can restart")
+
+    def test_dangles_recognizes_russian_mid_thought_pauses(self):
+        for phrase in [
+            "Ну",
+            "Короче",
+            "Подожди",
+            "Я думаю потому что",
+            "Слушай, то есть",
+            "Если мы сделаем и",
+            "Капри, проверь чтобы",
+        ]:
+            self.assertTrue(CV.dangles(phrase), f"Expected Russian mid-thought pause to dangle: {phrase!r}")
+        for done in [
+            "Готово.",
+            "Да, всё работает",
+            "Открой браузер",
+        ]:
+            self.assertFalse(CV.dangles(done), f"Expected complete Russian utterance not to dangle: {done!r}")
+
+    def test_smart_turn_eou_fail_open_and_cpu_inference(self):
+        # Missing model file fails open cleanly with 0 VRAM / 0 crash
+        self.assertIsNone(CV.SmartTurnEou.load("/nonexistent/smart-turn-v3.2-cpu.onnx"))
+
+        # Mock ONNX session returns bounded completion probability and trims audio to <= 8 s
+        fake_sess = mock.MagicMock()
+        fake_inp = mock.MagicMock()
+        fake_inp.name = "input_features"
+        fake_sess.get_inputs.return_value = [fake_inp]
+        fake_sess.run.return_value = [CV.np.array([[0.87]], dtype=CV.np.float32)]
+        eou = CV.SmartTurnEou(fake_sess)
+        long_pcm = CV.np.zeros(16000 * 12, dtype=CV.np.float32)
+        prob = eou.predict_complete(long_pcm)
+        self.assertIsNotNone(prob)
+        self.assertAlmostEqual(prob, 0.87, places=2)
+        fed = fake_sess.run.call_args[0][1]["input_features"]
+        self.assertLessEqual(fed.shape[-1], 16000 * 8)
+
+    def test_speech_turn_queue_buffers_while_speaking_and_flushes_in_order(self):
+        q = CV.SpeechTurnQueue(maxlen=2)
+        self.assertEqual(len(q), 0)
+        q.enqueue({"text": "Первый вопрос", "ms": {}})
+        q.enqueue({"text": "Второй вопрос", "ms": {}})
+        q.enqueue({"text": "Третий вопрос", "ms": {}})
+        # Bounded deque keeps latest 2 items without unbounded RAM growth
+        self.assertEqual(len(q), 2)
+        flushed = q.drain()
+        self.assertEqual([x["text"] for x in flushed], ["Второй вопрос", "Третий вопрос"])
+        self.assertEqual(len(q), 0)
+        # Empty / whitespace text is ignored
+        q.enqueue({"text": "   ", "ms": {}})
+        self.assertEqual(len(q), 0)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

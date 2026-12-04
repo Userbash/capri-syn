@@ -26,7 +26,7 @@ example; a missing file means the built-in defaults below). State: ~/.local/stat
   capri-watch --once           one poll pass, flush at once, exit
   capri-watch --print-config   the merged config as JSON
 """
-import argparse, base64, copy, datetime as dt, fnmatch, glob, inspect, json, os, re, socket, sqlite3, subprocess, sys, time
+import argparse, base64, copy, datetime as dt, fnmatch, glob, hashlib, inspect, json, os, re, socket, sqlite3, subprocess, sys, time
 
 try:
     import tomllib
@@ -86,6 +86,7 @@ DEFAULTS = {
         "battery_low": {"enabled": False, "below_pct": 15},
         "gpu_hot": {"enabled": False, "above_c": 85},
         "calendar": {"enabled": False, "lead_min": 10, "db": ""},   # db: a SQLite calendar (see docs/WATCH.md)
+        "screen_alert": {"enabled": False, "cooldown_s": 180},     # local 0-VRAM OCR critical error detector via capri-vision
     },
 }
 
@@ -901,7 +902,44 @@ class Calendar(Source):
         return out
 
 
-SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar]
+class ScreenAlert(Source):
+    """Opt-in local 0-VRAM screen critical-error detector backed by `capri-vision fast active`."""
+    name = "screen"
+    kinds = ("screen_alert",)
+    CRITICAL_RX = re.compile(
+        r"(Traceback \(most recent call last\)|CUDA out of memory|Out of memory|Kernel panic|Segmentation fault|\bFATAL\b|panic:)",
+        re.IGNORECASE,
+    )
+
+    def poll(self, now):
+        rc, out, _ = self.sys.run(["capri-vision", "fast", "active"], timeout=15)
+        if rc != 0 or not out.strip():
+            return []
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            return []
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return []
+        m = self.CRITICAL_RX.search(text)
+        if not m:
+            return []
+        snippet = clean(text[max(0, m.start() - 20):m.end() + 140], 180)
+        sig = hashlib.sha256(snippet.lower().encode("utf-8", errors="ignore")).hexdigest()[:12]
+        cooldown = float(self.cfg["event"]["screen_alert"].get("cooldown_s", 180))
+        seen = self.state.setdefault("seen", {})
+        if now - float(seen.get(sig, 0.0)) < cooldown:
+            return []
+        seen[sig] = now
+        # Bound state size to avoid unbounded growth
+        if len(seen) > 64:
+            for old_k in sorted(seen, key=lambda k: seen[k])[: len(seen) - 32]:
+                seen.pop(old_k, None)
+        return [Ev("screen_alert", f"screen_alert:{self.host}:{sig}", f"screen error detected: {snippet}")]
+
+
+SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar, ScreenAlert]
 
 # ─── the watcher: dedupe, bundling, gates, delivery ────────────────────────────────────────
 

@@ -215,6 +215,51 @@ class CapriRegistryTests(unittest.TestCase):
                         f"{p.name}:{idx} non-English comment: {comment[:40]}",
                     )
 
+    def test_persistent_fts5_memory_remember_recall_forget_and_mcp(self):
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = mod.RegistryPaths(
+                skill_dirs=[],
+                agent_dirs=[],
+                mcp_json_files=[],
+                mcp_toml_files=[],
+                mcp_descriptor_files=[],
+                db_path=root / "registry.db",
+            )
+            r1 = mod.memory_remember(paths, "gpu_budget", "Basalt uses 15.2 GB VRAM; voice and vision stay 0 VRAM", tags="hardware,vram")
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["key"], "gpu_budget")
+
+            # Verify Russian + English FTS5 BM25 recall
+            mod.memory_remember(paths, "preferred_lang", "Пользователь предпочитает русский язык и краткие ответы", tags="prefs,ru")
+            hits_en = mod.memory_recall(paths, "VRAM voice", limit=5)
+            self.assertEqual(len(hits_en), 1)
+            self.assertEqual(hits_en[0]["key"], "gpu_budget")
+
+            hits_ru = mod.memory_recall(paths, "русский язык", limit=5)
+            self.assertEqual(len(hits_ru), 1)
+            self.assertEqual(hits_ru[0]["key"], "preferred_lang")
+
+            # Verify MCP tools/list & tools/call integration
+            listed = mod.handle_mcp_request({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}, paths=paths)
+            names = {t["name"] for t in listed["result"]["tools"]}
+            self.assertTrue({"memory_remember", "memory_recall", "memory_forget"}.issubset(names))
+
+            mcp_recall = mod.handle_mcp_request(
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "memory_recall", "arguments": {"query": "VRAM"}}},
+                paths=paths,
+            )
+            payload = json.loads(mcp_recall["result"]["content"][0]["text"])
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["count"], 1)
+
+            # Forget removes the fact cleanly
+            fg = mod.memory_forget(paths, "gpu_budget")
+            self.assertTrue(fg["ok"])
+            self.assertTrue(fg["deleted"])
+            self.assertEqual(mod.memory_recall(paths, "VRAM", limit=5), [])
+
 
 if __name__ == "__main__":
     unittest.main()

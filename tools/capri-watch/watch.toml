@@ -100,3 +100,7 @@ above_c = 85
 enabled = false
 lead_min = 10
 db = ""                   # the calendar's .db file (read-only); empty = off
+
+[event.screen_alert]      # local 0-VRAM critical OCR error detector via `capri-vision fast active`
+enabled = false
+cooldown_s = 180

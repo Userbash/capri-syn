@@ -197,6 +197,8 @@ pub(super) struct VoiceState {
     keyup: Option<Instant>,
     heard_at: Option<Instant>,
     submit_at: Option<Instant>,
+    /// True once a thinking filler (`{"op":"filler"}`) was sent for the current slow spoken turn.
+    filler_sent: bool,
     pub stats: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -1471,6 +1473,7 @@ impl Avatar {
             self.voice.said = Said::default();
             self.voice.turn = Some(b.turn);
             self.voice.unprompted = unprompted;
+            self.voice.filler_sent = false;
             self.voice.speech = if unprompted { Speech::unprompted() } else { Speech::default() };
             if unprompted {
                 // Never a pause or a duck for these: only calls and games are left to push down.
@@ -1601,6 +1604,24 @@ impl Avatar {
         self.voice_guard();
         self.voice_mic_guard(cx);
         self.voice_wake_tick(cx);
+        if !self.voice.busy {
+            self.voice.filler_sent = false;
+        } else if self.voice.turn.is_some()
+            && self.voice.said.sent == 0
+            && let Some(submit_at) = self.voice.submit_at
+        {
+            let elapsed = now.saturating_duration_since(submit_at).as_secs_f64();
+            if voice::should_emit_thinking_filler(
+                elapsed,
+                self.voice.filler_sent,
+                self.voice.link.is_some(),
+                self.voice_speaking(),
+                self.voice.unprompted,
+            ) {
+                self.voice.filler_sent = true;
+                self.voice_send(serde_json::json!({ "op": "filler" }));
+            }
+        }
         if self.voice.lips.is_none() && self.voice.mic.is_none() {
             return false;
         }
@@ -1624,7 +1645,11 @@ impl Avatar {
             return Some(t);
         }
         let wake = wake_deadline(self.voice.wake.retry_at, now).filter(|_| self.voice.cfg.wake_word && self.voice_on());
-        [self.voice.retry_at.filter(|_| self.voice_on() && self.voice.link.is_none()), wake].into_iter().flatten().min()
+        let filler = (self.voice.busy && !self.voice.filler_sent && self.voice.turn.is_some() && self.voice.said.sent == 0 && !self.voice.unprompted)
+            .then_some(self.voice.submit_at)
+            .flatten()
+            .map(|t| t + Duration::from_millis(1500));
+        [self.voice.retry_at.filter(|_| self.voice_on() && self.voice.link.is_none()), wake, filler].into_iter().flatten().min()
     }
 
     /// The tag while the mic is open, he waits for the words, or she speaks.

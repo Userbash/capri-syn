@@ -152,7 +152,7 @@ class ConfigTest(unittest.TestCase):
         on = {k for k in cw.EVENTS if c["event"][k]["enabled"]}
         self.assertEqual(on, {"ci_failed", "approval_waiting", "session_error", "unit_failed", "disk_low", "backup_failed"})
         self.assertEqual(set(cw.EVENTS) - on, {"pr_opened", "pr_merged", "review_requested", "long_turn", "release",
-                                               "battery_low", "gpu_hot", "calendar"})
+                                               "battery_low", "gpu_hot", "calendar", "screen_alert"})
         self.assertEqual(c["event"]["approval_waiting"]["after_s"], 30)
         self.assertEqual((c["event"]["disk_low"]["min_free_pct"], c["event"]["disk_low"]["min_free_gb"]), (10, 20))
         self.assertEqual(c["safeguards"]["quiet_hours"], "", "quiet hours default off")
@@ -881,6 +881,28 @@ class TransportTest(unittest.TestCase):
         t = cw.make_transport(cfg, sysx)
         t.send("watch:disk_low", "[watch] d")
         self.assertEqual(sysx.calls[-1][0], ["comms", "send", "--to", "capri", "--tag", "watch:disk_low", "[watch] d"])
+
+
+class ScreenAlertTest(unittest.TestCase):
+    def test_screen_alert_disabled_by_default_and_detects_critical_ocr_errors(self):
+        self.assertFalse(cw.DEFAULTS["event"]["screen_alert"]["enabled"])
+        cfg = config('[event.screen_alert]\nenabled = true\n')
+        sysx = FakeSys()
+        # Benign screen text produces no alert
+        sysx.set("capri-vision", out='{"ok": true, "text": "VS Code - main.rs - all tests passed"}\n')
+        w = cw.Watcher(cfg, sysx=sysx, dry_run=True, state={})
+        src = [s for s in w.sources if s.name == "screen"][0]
+        self.assertEqual(src.poll(1000.0), [])
+
+        # Critical traceback triggers deduplicated screen_alert event
+        sysx.set(
+            "capri-vision",
+            out='{"ok": true, "text": "Traceback (most recent call last):\\nRuntimeError: CUDA out of memory"}\n',
+        )
+        evs = src.poll(1060.0)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].kind, "screen_alert")
+        self.assertIn("Traceback", evs[0].text)
 
 
 if __name__ == "__main__":

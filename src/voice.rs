@@ -524,7 +524,6 @@ pub fn mood_for_emotion_tag(tag: &str) -> Option<crate::anim::Mood> {
 }
 
 /// Decide whether to emit a zero-latency cached thinking filler (`{"op":"filler"}`) during a slow tool call.
-#[allow(dead_code)]
 pub fn should_emit_thinking_filler(
     tool_elapsed_s: f64,
     already_sent: bool,

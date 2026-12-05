@@ -86,7 +86,15 @@ DEFAULTS = {
         "battery_low": {"enabled": False, "below_pct": 15},
         "gpu_hot": {"enabled": False, "above_c": 85},
         "calendar": {"enabled": False, "lead_min": 10, "db": ""},   # db: a SQLite calendar (see docs/WATCH.md)
-        "screen_alert": {"enabled": False, "cooldown_s": 180},     # local 0-VRAM OCR critical error detector via capri-vision
+        "screen_alert": {
+            "enabled": False,
+            "mode": "active",
+            "cooldown_s": 180,
+            "watch_activity": False,
+            "activity_cooldown_s": 240,
+            "min_change": 0.45,
+            "min_text_chars": 40,
+        },  # local 0-VRAM OCR screen awareness & critical error detector via capri-vision
         "reminder_due": {"enabled": False, "db_path": ""},         # user reminders/timers from capri-registry memory.db
     },
 }
@@ -904,16 +912,43 @@ class Calendar(Source):
 
 
 class ScreenAlert(Source):
-    """Opt-in local 0-VRAM screen critical-error detector backed by `capri-vision fast active`."""
+    """Opt-in local 0-VRAM screen awareness & critical-error detector backed by `capri-vision fast`."""
     name = "screen"
     kinds = ("screen_alert",)
     CRITICAL_RX = re.compile(
         r"(Traceback \(most recent call last\)|CUDA out of memory|Out of memory|Kernel panic|Segmentation fault|\bFATAL\b|panic:)",
         re.IGNORECASE,
     )
+    SENSITIVE_WIN_RX = re.compile(
+        r"(keepass|bitwarden|1password|incognito|инкогнито|приватн\w*\s+окн|polkit|госуслуг|сбербанк|тинькофф|т-банк)",
+        re.IGNORECASE,
+    )
+    SENSITIVE_TEXT_RX = re.compile(
+        r"(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN\s+(?:RSA\s+|OPENSSH\s+|EC\s+)?PRIVATE\s+KEY|введите\s+парол|enter\s+(?:your\s+)?password|\bcvv\b)",
+        re.IGNORECASE,
+    )
+    WORD_RX = re.compile(r"[A-Za-zА-Яа-яЁё0-9]{3,}")
+
+    @classmethod
+    def _is_sensitive(cls, text: str, active_win: str = "", active_app: str = "") -> bool:
+        if cls.SENSITIVE_WIN_RX.search(f"{active_app} {active_win}"):
+            return True
+        return bool(cls.SENSITIVE_TEXT_RX.search(text[:2000]))
+
+    @classmethod
+    def _word_distance(cls, prev_words: list[str], cur_words: set[str]) -> float:
+        if not prev_words:
+            return 1.0
+        prev_set = set(prev_words)
+        union = prev_set | cur_words
+        if not union:
+            return 0.0
+        return 1.0 - (len(prev_set & cur_words) / float(len(union)))
 
     def poll(self, now):
-        rc, out, _ = self.sys.run(["capri-vision", "fast", "active"], timeout=15)
+        ev_cfg = self.cfg["event"]["screen_alert"]
+        mode = "full" if str(ev_cfg.get("mode", "active")).lower() == "full" else "active"
+        rc, out, _ = self.sys.run(["capri-vision", "fast", mode], timeout=15)
         if rc != 0 or not out.strip():
             return []
         try:
@@ -921,23 +956,46 @@ class ScreenAlert(Source):
         except ValueError:
             return []
         text = str(payload.get("text") or "").strip()
-        if not text:
+        active_win = str(payload.get("active_window") or "").strip()
+        active_app = str(payload.get("active_app") or "").strip()
+        if not text or self._is_sensitive(text, active_win, active_app):
             return []
+
         m = self.CRITICAL_RX.search(text)
-        if not m:
+        if m:
+            snippet = clean(text[max(0, m.start() - 20):m.end() + 140], 180)
+            sig = hashlib.sha256(snippet.lower().encode("utf-8", errors="ignore")).hexdigest()[:12]
+            cooldown = float(ev_cfg.get("cooldown_s", 180))
+            seen = self.state.setdefault("seen", {})
+            if now - float(seen.get(sig, 0.0)) < cooldown:
+                return []
+            seen[sig] = now
+            if len(seen) > 64:
+                for old_k in sorted(seen, key=lambda k: seen[k])[: len(seen) - 32]:
+                    seen.pop(old_k, None)
+            return [Ev("screen_alert", f"screen_alert:{self.host}:{sig}", f"screen error detected: {snippet}")]
+
+        if not bool(ev_cfg.get("watch_activity", False)):
             return []
-        snippet = clean(text[max(0, m.start() - 20):m.end() + 140], 180)
-        sig = hashlib.sha256(snippet.lower().encode("utf-8", errors="ignore")).hexdigest()[:12]
-        cooldown = float(self.cfg["event"]["screen_alert"].get("cooldown_s", 180))
-        seen = self.state.setdefault("seen", {})
-        if now - float(seen.get(sig, 0.0)) < cooldown:
+        min_chars = int(ev_cfg.get("min_text_chars", 40))
+        if len(text) < min_chars:
             return []
-        seen[sig] = now
-        # Bound state size to avoid unbounded growth
-        if len(seen) > 64:
-            for old_k in sorted(seen, key=lambda k: seen[k])[: len(seen) - 32]:
-                seen.pop(old_k, None)
-        return [Ev("screen_alert", f"screen_alert:{self.host}:{sig}", f"screen error detected: {snippet}")]
+        cur_words = {w.lower() for w in self.WORD_RX.findall(text[:2500])}
+        if len(cur_words) < 4:
+            return []
+        prev_words = list(self.state.get("last_words") or [])
+        dist = self._word_distance(prev_words, cur_words)
+        self.state["last_words"] = sorted(cur_words)[:120]
+        min_change = float(ev_cfg.get("min_change", 0.45))
+        act_cooldown = float(ev_cfg.get("activity_cooldown_s", 240))
+        last_act = float(self.state.get("last_activity_ts", 0.0))
+        if dist < min_change or (now - last_act) < act_cooldown:
+            return []
+        self.state["last_activity_ts"] = now
+        excerpt = clean(text, 260)
+        sig = hashlib.sha256(excerpt.lower().encode("utf-8", errors="ignore")).hexdigest()[:12]
+        label = active_win or active_app or "desktop"
+        return [Ev("screen_alert", f"screen_activity:{self.host}:{sig}", f"screen ({label}): {excerpt}", level=False)]
 
 
 class ReminderSource(Source):

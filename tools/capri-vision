@@ -24,6 +24,7 @@ import argparse
 import base64
 import concurrent.futures
 import hashlib
+import importlib.util
 import io
 import itertools
 import json
@@ -43,6 +44,30 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+
+
+def _maybe_reexec_venv() -> None:
+    """Re-exec into the dedicated capri-vision venv when launched via system Python so RapidOCR/jeepney work."""
+    if __name__ != "__main__" or os.environ.get("CAPRI_VISION_NO_REEXEC") == "1":
+        return
+    venv_root = Path(
+        os.path.expanduser(os.environ.get("CAPRI_VISION_VENV", "~/.local/share/capri-vision/venv"))
+    )
+    venv_py = venv_root / "bin" / "python"
+    if not venv_py.is_file() or not os.access(venv_py, os.X_OK):
+        return
+    try:
+        cur_real = os.path.realpath(sys.executable)
+        venv_real = os.path.realpath(str(venv_py))
+    except OSError:
+        return
+    if cur_real == venv_real or os.path.realpath(sys.prefix) == os.path.realpath(str(venv_root)):
+        return
+    os.environ["CAPRI_VISION_NO_REEXEC"] = "1"
+    os.execv(str(venv_py), [str(venv_py), *sys.argv])
+
+
+_maybe_reexec_venv()
 
 import requests
 from PIL import Image, ImageChops
@@ -372,6 +397,50 @@ def run_local_ocr_image(
     return payload
 
 
+_URL_EXTRACT_RE = re.compile(
+    r"(?:https?://[^\s<>\"'()\[\]{}]+|www\.[^\s<>\"'()\[\]{}]+|\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:ru|рф|com|org|net|io|dev|ai|gg|tv|me|app|xyz)(?:/[^\s<>\"'()\[\]{}]*)?)",
+    re.IGNORECASE,
+)
+
+
+def extract_screen_entities(
+    text: str,
+    ui_elements: list[dict[str, str]] | None = None,
+    max_links: int = 12,
+    max_elements: int = 20,
+) -> dict[str, Any]:
+    """Extract deduplicated URLs/domains and structured UI elements (buttons, links, tabs, inputs)."""
+    links: list[str] = []
+    seen_links: set[str] = set()
+    if text:
+        for m in _URL_EXTRACT_RE.finditer(text):
+            raw = m.group(0).rstrip(".,;:!?)")
+            key = raw.lower()
+            if len(raw) >= 4 and key not in seen_links:
+                seen_links.add(key)
+                links.append(raw)
+                if len(links) >= max_links:
+                    break
+
+    elements: list[dict[str, str]] = []
+    seen_el: set[tuple[str, str]] = set()
+    for el in ui_elements or []:
+        if not isinstance(el, dict):
+            continue
+        role = str(el.get("role") or "").strip().lower()
+        label = " ".join(str(el.get("label") or "").split())[:100]
+        if not role or not label:
+            continue
+        pair = (role, label.lower())
+        if pair in seen_el:
+            continue
+        seen_el.add(pair)
+        elements.append({"role": role, "label": label})
+        if len(elements) >= max_elements:
+            break
+    return {"links": links, "elements": elements}
+
+
 def clean_ocr_lines(lines: list[str], max_chars: int = 4000) -> list[str]:
     """Filter 1-char UI icon noise, deduplicate lines, and cap total text size for fast LLM prefill."""
     out: list[str] = []
@@ -630,14 +699,22 @@ def _scan_atspi_desktop(atspi_mod: Any, t0: float, budget_s: float) -> dict[str,
     desktop = atspi_mod.get_desktop(0)
     apps: list[str] = []
     texts: list[str] = []
+    elements: list[dict[str, str]] = []
     seen: set[str] = set()
+    seen_el: set[tuple[str, str]] = set()
     active_app, active_win = "", ""
+    _UI_ROLES = {"push button", "toggle button", "link", "page tab", "entry", "text", "heading", "menu item", "check box", "radio button", "combo box"}
 
     def _walk(node: Any, depth: int = 0) -> None:
         if len(texts) >= 60 or depth > 6 or time.perf_counter() > deadline:
             return
         try:
             name = (node.get_name() or "").strip()
+            role = ""
+            try:
+                role = (node.get_role_name() or "").strip().lower()
+            except Exception:
+                pass
             txt = ""
             try:
                 ti = node.get_text_iface()
@@ -651,6 +728,11 @@ def _scan_atspi_desktop(atspi_mod: Any, t0: float, budget_s: float) -> dict[str,
             if piece and piece not in seen and len(piece) > 1:
                 seen.add(piece)
                 texts.append(piece[:200])
+            if role in _UI_ROLES and piece and len(elements) < 24:
+                pair = (role, piece[:100].lower())
+                if pair not in seen_el:
+                    seen_el.add(pair)
+                    elements.append({"role": role, "label": piece[:100]})
             for idx in range(min(node.get_child_count(), 32)):
                 if time.perf_counter() > deadline:
                     break
@@ -682,6 +764,7 @@ def _scan_atspi_desktop(atspi_mod: Any, t0: float, budget_s: float) -> dict[str,
         "active_app": active_app,
         "active_window": active_win,
         "text": "\n".join(texts),
+        "elements": elements,
         "nodes": len(texts),
         "elapsed_ms": int((time.perf_counter() - t0) * 1000),
     }
@@ -719,6 +802,7 @@ def read_screen_fast(
 
     atspi_text = str(atspi.get("text") or "").strip()
     if not force_ocr and len(atspi_text) >= 60:
+        entities = extract_screen_entities(atspi_text, ui_elements=atspi.get("elements"))
         out: dict[str, Any] = {
             "ok": True,
             "tier": "atspi",
@@ -726,6 +810,8 @@ def read_screen_fast(
             "apps": atspi.get("apps", []),
             "active_app": atspi.get("active_app", ""),
             "active_window": atspi.get("active_window", ""),
+            "links": entities["links"],
+            "elements": entities["elements"],
             "ocr_cached": False,
             "elapsed_ms": int((time.perf_counter() - t0) * 1000),
         }
@@ -779,19 +865,25 @@ def read_screen_fast(
 
     ocr_text = str(ocr_res.get("text") or "").strip()
     combined = ocr_text if ocr_text else atspi_text
+    ocr_ok = bool(ocr_res.get("ok"))
+    entities = extract_screen_entities(combined, ui_elements=atspi.get("elements"))
     out = {
-        "ok": bool(ocr_res.get("ok") or atspi.get("ok")),
+        "ok": bool(combined or ocr_ok),
         "tier": "ocr" if ocr_text else "atspi",
         "text": combined,
         "lines": int(ocr_res.get("lines", 0)),
         "apps": atspi.get("apps", []),
         "active_app": atspi.get("active_app", ""),
         "active_window": atspi.get("active_window", ""),
+        "links": entities["links"],
+        "elements": entities["elements"],
         "ocr_cached": bool(ocr_res.get("ocr_cached", False)),
         "ocr_mode": str(ocr_res.get("ocr_mode", "full")),
         "ocr_ms": int(ocr_res.get("elapsed_ms", 0)),
         "elapsed_ms": int((time.perf_counter() - t0) * 1000),
     }
+    if not ocr_ok:
+        out["ocr_error"] = str(ocr_res.get("error") or ocr_res.get("ocr_mode") or "ocr_unavailable")
     if return_frame:
         out["_frame"] = raw_frame
     return out
@@ -1362,7 +1454,7 @@ def analyze_images(
             if attempt == 0:
                 time.sleep(0.5)
                 continue
-            raise RuntimeError(f"Vision HTTP request failed: {last_err}") from exc
+            break
 
         if resp.status_code == 200:
             data = resp.json()
@@ -1387,14 +1479,39 @@ def analyze_images(
         if resp.status_code in (429, 502, 503, 504) and attempt == 0:
             time.sleep(0.8)
             continue
-        raise RuntimeError(f"Vision API error ({last_err})")
+        break
 
-    raise RuntimeError(f"Vision API failed: {last_err}")
+    # Runtime fallback: if an external Vision API failed, try local Basalt native Vision once.
+    if cfg.api_key != "local-basalt":
+        prefer = os.environ.get("CAPRI_VISION_PREFER_LOCAL", "fallback").strip().lower()
+        if prefer not in ("0", "false", "no", "off"):
+            local_cfg = discover_local_vision_backend()
+            if local_cfg is not None:
+                fallback_cfg = VisionConfig(
+                    base_url=local_cfg.base_url,
+                    api_key=local_cfg.api_key,
+                    model=local_cfg.model,
+                    wire_api="chat_completions",
+                    detail=eff_detail,
+                    max_dim=eff_max_dim,
+                    timeout_s=max(cfg.timeout_s, 60.0),
+                )
+                return analyze_images(
+                    fallback_cfg,
+                    raw_images,
+                    prompt=prompt,
+                    detail=eff_detail,
+                    max_dim=eff_max_dim,
+                    max_tokens=max_tokens,
+                )
+
+    raise RuntimeError(f"Vision API error ({last_err})")
 
 
 def vision_status_report(cfg: VisionConfig) -> dict[str, Any]:
     backend = detect_capture_backend()
     local_cfg = discover_local_vision_backend()
+    has_rapidocr = (importlib.util.find_spec("rapidocr") is not None) and (not _OCR_UNAVAILABLE)
     return {
         "ok": cfg.configured and backend is not None,
         "configured": cfg.configured,
@@ -1405,7 +1522,7 @@ def vision_status_report(cfg: VisionConfig) -> dict[str, Any]:
         "detail": cfg.detail,
         "max_dim": cfg.max_dim,
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
-        "ocr_ready": not _OCR_UNAVAILABLE,
+        "ocr_ready": has_rapidocr,
         "cache_entries": len(_VISION_CACHE),
         "ocr_cache_entries": len(_OCR_CACHE),
     }
@@ -1856,7 +1973,7 @@ def handle_mcp_request(req: dict[str, Any], cfg: VisionConfig | None = None) -> 
                 "id": req_id,
                 "result": {
                     "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
-                    "isError": False,
+                    "isError": not bool(out.get("ok", True)),
                 },
             }
         except Exception as exc:

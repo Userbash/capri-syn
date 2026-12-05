@@ -965,7 +965,7 @@ class RussianNaturalTts(unittest.TestCase):
                 ('en', 'Discord'),
                 ('ru', 'и проверила'),
                 ('en', 'GitHub'),
-                ('ru', 'на 100 процентов.'),
+                ('ru', 'на сто процентов.'),
             ],
         )
 
@@ -1312,6 +1312,38 @@ class RussianNaturalTts(unittest.TestCase):
             v.say_q.clear()
             v.play_q.clear()
             v.cv.notify_all()
+
+
+class RussianLanguageGuardTests(unittest.TestCase):
+    """Ensure units, domains, technical acronyms, and system notices stay in Russian without jarring EN voice switches."""
+
+    def test_units_versions_degrees_and_ru_domains_stay_russian(self):
+        segs = CV.Tts._split_ru_en_segments("Занято 16 GB на 60 Hz, v0.6.0, 50°C, сайт 74.ru")
+        self.assertTrue(segs)
+        self.assertTrue(all(lang == 'ru' for lang, _ in segs), f"Unexpected EN segment: {segs}")
+        joined = " ".join(txt for _, txt in segs)
+        self.assertIn("гигабайт", joined)
+        self.assertIn("герц", joined)
+        self.assertIn("версия", joined)
+        self.assertIn("градус", joined)
+        self.assertIn("точка ру", joined)
+
+    def test_case_insensitive_tech_terms_ru_and_genuine_brands_en(self):
+        segs = CV.Tts._split_ru_en_segments("Запусти vision через api на linux, а потом открой Discord и GitHub")
+        langs_by_tok = [(lang, txt) for lang, txt in segs]
+        en_chunks = [txt for lang, txt in langs_by_tok if lang == 'en']
+        ru_joined = " ".join(txt for lang, txt in langs_by_tok if lang == 'ru')
+        self.assertIn("Вижн", ru_joined)
+        self.assertIn("апи", ru_joined)
+        self.assertIn("Линукс", ru_joined)
+        self.assertIn("Discord", en_chunks)
+        self.assertIn("GitHub", en_chunks)
+
+    def test_rest_notice_translates_to_russian_and_single_letter_does_not_switch_to_en(self):
+        cleaned = CV.Tts._clean_ru_text("The rest is on the line.")
+        self.assertEqual(cleaned, "Остальное в окне.")
+        segs = CV.Tts._split_ru_en_segments("Параметр x равен 5")
+        self.assertTrue(all(lang == 'ru' for lang, _ in segs), f"Single letter must not trigger EN: {segs}")
 
 
 if __name__ == '__main__':

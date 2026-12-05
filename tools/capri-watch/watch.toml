@@ -101,9 +101,14 @@ enabled = false
 lead_min = 10
 db = ""                   # the calendar's .db file (read-only); empty = off
 
-[event.screen_alert]      # local 0-VRAM critical OCR error detector via `capri-vision fast active`
+[event.screen_alert]      # local 0-VRAM OCR screen awareness & critical error detector via `capri-vision fast`
 enabled = false
+mode = "active"
 cooldown_s = 180
+watch_activity = false
+activity_cooldown_s = 240
+min_change = 0.45
+min_text_chars = 40
 
 [event.reminder_due]
 enabled = false

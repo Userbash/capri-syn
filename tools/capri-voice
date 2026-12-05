@@ -97,8 +97,16 @@ SAY_FIX = [(r'\bSynaps\b', 'Synapse'), (r'\bGPUI\b', 'G P U I'), (r'\bavatarctl\
 CYRILLIC_RE = re.compile(r'[А-Яа-яЁё]')
 SAY_FIX_RU = [
     (r'\bSynaps\b', 'Синапс'), (r'\bBasalt\b', 'Базальт'), (r'\bBazzite\b', 'Баззайт'),
-    (r'\bVRAM\b', 'видеопамять'), (r'\bGPU\b', 'ГПУ'), (r'\bCPU\b', 'ЦПУ'),
-    (r'\bAPI\b', 'апи'), (r'\bGPUI\b', 'джи пи ю ай'), (r'\bCapri\b', 'Капри'),
+    (r'\bCapri\b', 'Капри'), (r'\bVRAM\b', 'видеопамять'), (r'\bRAM\b', 'ОЗУ'),
+    (r'\bGPU\b', 'ГПУ'), (r'\bCPU\b', 'ЦПУ'), (r'\bAPI\b', 'апи'),
+    (r'\bGPUI\b', 'джи пи ю ай'), (r'\bMCP\b', 'эм си пи'), (r'\bOCR\b', 'о си ар'),
+    (r'\bLLM\b', 'эл эл эм'), (r'\bTTS\b', 'ти ти эс'), (r'\bSTT\b', 'эс ти ти'),
+    (r'\bURL\b', 'ссылка'), (r'\bSSH\b', 'эс эс эйч'), (r'\bVPN\b', 'ви пи эн'),
+    (r'\bDNS\b', 'ди эн эс'), (r'\bSSD\b', 'эс эс ди'), (r'\bNVMe\b', 'эн ви эм и'),
+    (r'\bJSON\b', 'джейсон'), (r'\bSQL\b', 'эс кью эль'), (r'\bWi-?Fi\b', 'вайфай'),
+    (r'\bVision\b', 'Вижн'), (r'\bLinux\b', 'Линукс'), (r'\bWayland\b', 'Вейланд'),
+    (r'\bPython\b', 'Пайтон'), (r'\bRust\b', 'Раст'),
+    (r'^The rest is on the line\.?$', 'Остальное в окне.'),
 ]
 MIC_RATE, TTS_RATE, STEP_MS = 16000, 24000, 90
 
@@ -989,7 +997,7 @@ class Tts:
                 log(f'tts piper-ru unavailable: {e}')
         return self.piper_ru
 
-    _EN_SPAN_RE = re.compile(r'[A-Za-z][A-Za-z0-9._+-]*(?:\s+[A-Za-z][A-Za-z0-9._+-]*)*')
+    _EN_SPAN_RE = re.compile(r'(?<![A-Za-zА-Яа-яЁё])[A-Za-z]{2}[A-Za-z0-9._+-]*(?:\s+[A-Za-z]{2}[A-Za-z0-9._+-]*)*')
     _FILLER_PHRASES = ('Хм...', 'Ща гляну.', 'Секунду.', 'Ага.')
 
     def get_filler(self, idx=None):
@@ -1028,8 +1036,11 @@ class Tts:
     def _clean_ru_text(cls, text):
         cleaned = strip_markup(text)
         cleaned, _, _ = extract_emotion_tags(cleaned)
+        # Normalize numbers, units (16 GB, 60 Hz, 50°C), versions (v0.6.0), and Russian domains (.ru)
+        # BEFORE English span splitting so they stay in natural Russian instead of switching to Kokoro EN.
+        cleaned = normalize_ru_tts_text(cleaned)
         for a, b in SAY_FIX_RU:
-            cleaned = re.sub(a, b, cleaned)
+            cleaned = re.sub(a, b, cleaned, flags=re.IGNORECASE)
         # Drop emoji/non-BMP symbols that TTS engines can't phonemize cleanly.
         return ''.join(c for c in cleaned if ord(c) < 0x10000).strip()
 
@@ -1204,7 +1215,10 @@ class Tts:
         `pace`: "stretch" (Kokoro at speed 1, the time scaled by 1/speed in the rubberband pass)
         or "model" (Kokoro's own speed); without rubberband it is always "model"."""
         v = parse_voice(voice)
-        if CYRILLIC_RE.search(text) and (getattr(self, 'silero_ru', None) is not None or getattr(self, 'piper_ru', None) is not None):
+        # Route pure-Russian or Russian-normalized phrases (e.g. "The rest is on the line." -> "Остальное в окне.")
+        # to Silero RU so short system notices never switch unexpectedly to an English voice.
+        ru_candidate = self._clean_ru_text(text) if (getattr(self, 'silero_ru', None) is not None or getattr(self, 'piper_ru', None) is not None) else text
+        if CYRILLIC_RE.search(ru_candidate) and (getattr(self, 'silero_ru', None) is not None or getattr(self, 'piper_ru', None) is not None):
             a = None
             if RU_TTS_ENGINE in ('auto', 'silero') and getattr(self, 'silero_ru', None) is not None:
                 try:
@@ -1489,14 +1503,25 @@ _RU_UNIT_FORMS = {
 
 
 def normalize_ru_tts_text(text):
-    """Normalize Russian numbers, percentages, versions, decimals, and technical units for natural Silero TTS."""
-    if not text or not re.search(r'\d', text):
+    """Normalize Russian domains, numbers, percentages, versions, decimals, and technical units for natural Silero TTS."""
+    if not text:
         return text
+
+    out = text
+    # Spoken Russian/common TLDs attached to hostnames (e.g. `74.ru`, `pogoda.74.ru`, `habr.com`).
+    out = re.sub(r'(?<=[A-Za-zА-Яа-яЁё0-9])\.(ru)\b', ' точка ру', out, flags=re.IGNORECASE)
+    out = re.sub(r'(?<=[A-Za-zА-Яа-яЁё0-9])\.(рф)\b', ' точка рф', out, flags=re.IGNORECASE)
+    out = re.sub(r'(?<=[A-Za-zА-Яа-яЁё0-9])\.(com)\b', ' точка ком', out, flags=re.IGNORECASE)
+    out = re.sub(r'(?<=[A-Za-zА-Яа-яЁё0-9])\.(org)\b', ' точка орг', out, flags=re.IGNORECASE)
+    out = re.sub(r'(?<=[A-Za-zА-Яа-яЁё0-9])\.(net)\b', ' точка нет', out, flags=re.IGNORECASE)
+
+    if not re.search(r'\d', out):
+        return out
 
     def _ver(m):
         parts = [_ru_int_words(int(p)) for p in m.group(1).split('.')]
         return 'версия ' + ' точка '.join(parts)
-    out = re.sub(r'\bv(\d+(?:\.\d+)+)\b', _ver, text, flags=re.IGNORECASE)
+    out = re.sub(r'\bv(\d+(?:\.\d+)+)\b', _ver, out, flags=re.IGNORECASE)
 
     def _pct(m):
         whole = int(m.group(1))

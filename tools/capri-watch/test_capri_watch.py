@@ -967,6 +967,45 @@ class ReminderSourceTest(unittest.TestCase):
         for i in range(3):
             self.assertIn(f"ev s{i}", buf.getvalue())
 
+    def test_screen_awareness_emits_on_activity_change_respects_cooldown_and_redacts_sensitive(self):
+        cfg = config(
+            '[event.screen_alert]\n'
+            'enabled = true\n'
+            'mode = "full"\n'
+            'watch_activity = true\n'
+            'activity_cooldown_s = 120\n'
+            'min_change = 0.45\n'
+            'min_text_chars = 30\n'
+        )
+        replies = [
+            (0, json.dumps({"ok": True, "text": "Новости Челябинска на сайте 74 точка ру: открылся новый парк в центре города", "active_window": "Firefox", "active_app": "firefox"}), ""),
+            (0, json.dumps({"ok": True, "text": "Новости Челябинска на сайте 74 точка ру: открылся новый парк в центре города", "active_window": "Firefox", "active_app": "firefox"}), ""),
+            (0, json.dumps({"ok": True, "text": "KeePassXC - введите пароль от базы ключей secret_key", "active_window": "KeePassXC", "active_app": "keepassxc"}), ""),
+            (0, json.dumps({"ok": True, "text": "Компиляция проекта Rust cargo build release завершена успешно без предупреждений", "active_window": "Konsole", "active_app": "konsole"}), ""),
+        ]
+        idx = {"n": 0}
+
+        class SeqSys(FakeSys):
+            def run(self, argv, timeout=15, stdin=None):
+                i = min(idx["n"], len(replies) - 1)
+                idx["n"] += 1
+                return replies[i]
+
+        w = cw.Watcher(cfg, sysx=SeqSys(), dry_run=True, state={})
+        src = [s for s in w.sources if s.name == "screen"][0]
+        # 1st tick: new desktop activity -> fires
+        evs1 = src.poll(1000.0)
+        self.assertEqual(len(evs1), 1)
+        self.assertIn("Firefox", evs1[0].text)
+        # 2nd tick (identical screen): silent
+        self.assertEqual(src.poll(1200.0), [])
+        # 3rd tick (sensitive password manager): MUST be blocked by privacy guard
+        self.assertEqual(src.poll(1400.0), [])
+        # 4th tick (major change after cooldown): fires
+        evs4 = src.poll(1500.0)
+        self.assertEqual(len(evs4), 1)
+        self.assertIn("Konsole", evs4[0].text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

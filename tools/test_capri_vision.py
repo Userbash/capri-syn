@@ -644,6 +644,75 @@ class CapriVisionTests(unittest.TestCase):
         self.assertEqual(len(resps), 2)
         self.assertEqual(resps[0]["id"], 2, "Fast vision_status (id=2) must finish BEFORE slow vision_see_screen (id=1)")
 
+    def test_vision_status_reports_false_ocr_ready_when_rapidocr_missing(self) -> None:
+        cfg = self.mod.VisionConfig(base_url="https://api.example.invalid/v1", api_key="k", model="m")
+        with mock.patch.object(self.mod.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(self.mod, "discover_local_vision_backend", return_value=None), \
+                mock.patch.object(self.mod, "detect_capture_backend", return_value="kwin_dbus"):
+            rep = self.mod.vision_status_report(cfg)
+        self.assertFalse(rep["ocr_ready"])
+
+    def test_read_screen_fast_marks_ok_false_and_sets_ocr_error_when_both_empty_and_ocr_failed(self) -> None:
+        res = self.mod.read_screen_fast(
+            mode="full",
+            atspi_fn=lambda: {"ok": True, "text": "", "apps": ["App"], "active_app": "", "active_window": ""},
+            capture_fn=lambda _m: b"fake-frame-bytes",
+            ocr_fn=lambda _b: {"ok": False, "text": "", "lines": 0, "ocr_mode": "unavailable", "elapsed_ms": 0},
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("ocr_error"), "unavailable")
+
+    def test_mcp_request_propagates_is_error_when_tool_returns_ok_false(self) -> None:
+        req = {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "vision_read_document", "arguments": {"path": "/nonexistent/file.txt"}}}
+        resp = self.mod.handle_mcp_request(req)
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+
+    def test_analyze_images_falls_back_to_local_basalt_when_external_api_fails(self) -> None:
+        self.mod.clear_vision_cache()
+        img = Image.new("RGB", (64, 64), (30, 60, 90))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+
+        ext_cfg = self.mod.VisionConfig(base_url="https://ext.example.invalid/v1", api_key="ext-key", model="ext-vlm")
+        local_cfg = self.mod.VisionConfig(base_url="http://127.0.0.1:8081/v1", api_key="local-basalt", model="Inkling-2-Mini")
+
+        calls: list[str] = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            calls.append(url)
+            resp = mock.MagicMock()
+            if "ext.example.invalid" in url:
+                resp.status_code = 500
+                resp.text = "upstream down"
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = {"choices": [{"message": {"content": "Local fallback ok"}}]}
+            return resp
+
+        with mock.patch.object(self.mod._HTTP_SESSION, "post", side_effect=fake_post), \
+                mock.patch.object(self.mod, "discover_local_vision_backend", return_value=local_cfg):
+            out = self.mod.analyze_images(ext_cfg, [raw], prompt="Describe")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["text"], "Local fallback ok")
+        self.assertEqual(out["model"], "Inkling-2-Mini")
+        self.assertTrue(any("127.0.0.1:8081" in u for u in calls))
+
+    def test_extract_screen_entities_finds_links_and_deduplicates_ui_elements(self) -> None:
+        text = "Открыт сайт https://74.ru/text/gorod/ и зеркало github.com/Userbash/capri-syn (74.ru)"
+        raw_els = [
+            {"role": "push button", "label": "Copy"},
+            {"role": "push button", "label": "copy"},
+            {"role": "link", "label": "Новости дня"},
+            {"role": "page tab", "label": "Terminal 1"},
+        ]
+        ent = self.mod.extract_screen_entities(text, ui_elements=raw_els)
+        self.assertIn("https://74.ru/text/gorod/", ent["links"])
+        self.assertIn("github.com/Userbash/capri-syn", ent["links"])
+        self.assertEqual(len(ent["elements"]), 3)
+        self.assertEqual(ent["elements"][0], {"role": "push button", "label": "Copy"})
+
 
 if __name__ == "__main__":
     unittest.main()

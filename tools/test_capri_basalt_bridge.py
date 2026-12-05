@@ -581,7 +581,7 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         recovered = bridge.apply_degeneration_recovery(payload, dropped)
         self.assertNotEqual(recovered["session_id"], "capri-kv-abc")
         self.assertGreater(float(recovered.get("presence_penalty", 0.0)), 0.0)
-        self.assertIn("complete", str(recovered["messages"][0]["content"]).lower())
+        self.assertIn("полных предложениях", str(recovered["messages"][0]["content"]).lower())
 
     def test_native_vision_passthrough_detected_from_models_modalities(self) -> None:
         bridge.rewrite_models_payload({
@@ -702,6 +702,50 @@ class CapriBasaltBridgeTest(unittest.TestCase):
             out3, cnt3 = bridge.inject_durable_memory(out1, db_path=str(db))
             self.assertEqual(cnt3, 0)
             self.assertEqual(out3[0]["content"], out1[0]["content"])
+
+    def test_auto_inject_screen_context_triggers_on_visual_query_preserves_prefix_and_redacts_passwords(self) -> None:
+        base_msgs = [
+            {"role": "system", "content": "Ты Капри."},
+            {"role": "user", "content": "Привет, как дела?"},
+        ]
+        # Non-visual query -> no-op
+        out0, added0 = bridge.auto_inject_screen_context(base_msgs, capture_fn=lambda: "Firefox: Новости дня")
+        self.assertFalse(added0)
+        self.assertEqual(out0, base_msgs)
+
+        # Visual query -> injects ONLY into latest user message (system prompt untouched for KV cache!)
+        vis_msgs = [
+            {"role": "system", "content": "Ты Капри."},
+            {"role": "user", "content": "Посмотри что у меня сейчас на экране"},
+        ]
+        out1, added1 = bridge.auto_inject_screen_context(vis_msgs, capture_fn=lambda: "Konsole: cargo test OK")
+        self.assertTrue(added1)
+        self.assertEqual(out1[0]["content"], "Ты Капри.")
+        self.assertIn("Авто-зрение экрана (RapidOCR)", out1[1]["content"])
+        self.assertIn("cargo test OK", out1[1]["content"])
+
+        # Sensitive screen (password prompt) -> blocked by privacy guard
+        out_priv, added_priv = bridge.auto_inject_screen_context(vis_msgs, capture_fn=lambda: "KeePassXC: введите пароль")
+        self.assertFalse(added_priv)
+        self.assertEqual(out_priv, vis_msgs)
+
+        # Developer code mentioning api_key must NOT falsely blind auto-vision
+        out_dev, added_dev = bridge.auto_inject_screen_context(
+            [{"role": "user", "content": "Ну-ка, что у меня на дисплее?"}],
+            capture_fn=lambda: "Окно: Konsole | Текст: def load(api_key): return True",
+        )
+        self.assertTrue(added_dev)
+        self.assertIn("def load(api_key)", out_dev[0]["content"])
+
+        # Visual follow-up continuity: short follow-up after vision turn still gets live screen context
+        followup_msgs = [
+            {"role": "user", "content": "Озвучь, что ты видишь"},
+            {"role": "assistant", "content": "Сейчас гляну экран."},
+            {"role": "user", "content": "Ну, давай"},
+        ]
+        out_fu, added_fu = bridge.auto_inject_screen_context(followup_msgs, capture_fn=lambda: "Окно: Firefox | Ссылки: 74.ru")
+        self.assertTrue(added_fu)
+        self.assertIn("74.ru", out_fu[-1]["content"])
 
 
 if __name__ == "__main__":

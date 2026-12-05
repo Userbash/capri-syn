@@ -1472,13 +1472,54 @@ def _ru_plural(n, one, few, many):
     return many
 
 
+def _ru_int_words_fallback(n):
+    """Zero-dependency Russian cardinal words fallback (0..999_999) when `num2words` is unavailable."""
+    n = int(n)
+    if n < 0:
+        return f'минус {_ru_int_words_fallback(-n)}'
+    if n == 0:
+        return 'ноль'
+    if n >= 1_000_000:
+        return str(n)
+    ones_m = ('', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять')
+    ones_f = ('', 'одна', 'две', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять')
+    teens = ('десять', 'одиннадцать', 'двенадцать', 'тринадцать', 'четырнадцать',
+             'пятнадцать', 'шестнадцать', 'семнадцать', 'восемнадцать', 'девятнадцать')
+    tens = ('', '', 'двадцать', 'тридцать', 'сорок', 'пятьдесят', 'шестьдесят', 'семьдесят', 'восемьдесят', 'девяносто')
+    hundreds = ('', 'сто', 'двести', 'триста', 'четыреста', 'пятьсот', 'шестьсот', 'семьсот', 'восемьсот', 'девятьсот')
+
+    def _chunk(val, fem=False):
+        out = []
+        h, rem = divmod(val, 100)
+        if h:
+            out.append(hundreds[h])
+        if 10 <= rem <= 19:
+            out.append(teens[rem - 10])
+        else:
+            t, u = divmod(rem, 10)
+            if t:
+                out.append(tens[t])
+            if u:
+                out.append((ones_f if fem else ones_m)[u])
+        return out
+
+    parts = []
+    th, rest = divmod(n, 1000)
+    if th:
+        parts.extend(_chunk(th, fem=True))
+        parts.append(_ru_plural(th, 'тысяча', 'тысячи', 'тысяч'))
+    if rest:
+        parts.extend(_chunk(rest, fem=False))
+    return ' '.join(parts)
+
+
 @functools.lru_cache(maxsize=256)
 def _ru_int_words(n):
     try:
         from num2words import num2words
         return num2words(int(n), lang='ru')
     except Exception:
-        return str(n)
+        return _ru_int_words_fallback(int(n))
 
 
 _RU_UNIT_FORMS = {

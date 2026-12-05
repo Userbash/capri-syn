@@ -883,6 +883,7 @@ class IgnoreCallApps(unittest.TestCase):
         # Another non-ignored call app must still be detected!
         self.assertEqual(CV.other_capture([discord, zoom], sources, ignore_apps=['discord']), 'Zoom')
 
+    @unittest.skipIf(CV.WIN, 'Linux PulseAudio Media only')
     def test_ignored_call_app_is_not_ducked(self):
         m = object.__new__(CV.Media)
         m.ignore = []
@@ -1150,6 +1151,7 @@ class RussianNaturalTts(unittest.TestCase):
         stuck.kill.assert_called_once()
         self.assertEqual(stuck.wait.call_count, 2)
 
+    @unittest.skipIf(CV.WIN, 'Linux PulseAudio Media only')
     def test_media_release_stops_idle_pactl_watcher_and_eof_clears_slot(self):
         m = CV.Media.__new__(CV.Media)
         m.lk = CV.threading.Lock()

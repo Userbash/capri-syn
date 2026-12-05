@@ -537,34 +537,94 @@ def verify_registry(paths: RegistryPaths) -> dict[str, Any]:
         conn.close()
 
 
-def read_skill_content(paths: RegistryPaths, name: str) -> dict[str, Any]:
-    """Read a discovered skill's SKILL.md strictly confined to configured skill roots."""
+def _read_confined_item(
+    paths: RegistryPaths,
+    kind: str,
+    name: str,
+    allowed_dirs: list[Path],
+) -> dict[str, Any]:
+    """Read a discovered skill or agent file strictly confined within its configured root directories."""
     refresh_registry(paths, force=False)
     conn = _connect_db(paths.db_path)
     try:
         row = conn.execute(
-            "SELECT name, path FROM items WHERE kind='skill' AND name=?",
-            (name.strip(),),
+            "SELECT name, path FROM items WHERE kind=? AND name=?",
+            (kind, name.strip()),
         ).fetchone()
     finally:
         conn.close()
+    label = kind.capitalize()
     if not row:
-        return {"ok": False, "error": f"Skill not found: {name}"}
+        return {"ok": False, "error": f"{label} not found: {name}"}
 
     target = Path(row[1]).resolve()
-    allowed_roots = [r.resolve() for r in paths.skill_dirs if r.is_dir()]
+    allowed_roots = [r.resolve() for r in allowed_dirs if r.is_dir()]
     if not any(target.is_relative_to(r) for r in allowed_roots):
-        return {"ok": False, "error": "Refused: skill path outside configured skill roots"}
+        return {"ok": False, "error": f"Refused: {kind} path outside configured {kind} roots"}
     if not target.is_file():
-        return {"ok": False, "error": f"Skill file missing: {target}"}
+        return {"ok": False, "error": f"{label} file missing: {target}"}
     text = target.read_text(encoding="utf-8", errors="replace")
-    truncated = len(text) > MAX_SKILL_READ_CHARS
     return {
         "ok": True,
         "name": row[0],
         "path": str(target),
-        "truncated": truncated,
+        "truncated": len(text) > MAX_SKILL_READ_CHARS,
         "content": text[:MAX_SKILL_READ_CHARS],
+    }
+
+
+def read_skill_content(paths: RegistryPaths, name: str) -> dict[str, Any]:
+    """Read a discovered skill's SKILL.md strictly confined to configured skill roots."""
+    return _read_confined_item(paths, "skill", name, paths.skill_dirs)
+
+
+def read_agent_content(paths: RegistryPaths, name: str) -> dict[str, Any]:
+    """Read a discovered agent manifest (.md/.toml) strictly confined to configured agent roots."""
+    return _read_confined_item(paths, "agent", name, paths.agent_dirs)
+
+
+_INFRA_TOOL_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("orca", "orchestration", "orca status / orca orchestration worker-list"),
+    ("synaps", "orchestration", "synaps --help"),
+    ("ansible-playbook", "iac", "--syntax-check --check --diff"),
+    ("ansible", "iac", "--check"),
+    ("terraform", "iac", "validate / plan"),
+    ("tofu", "iac", "validate / plan"),
+    ("chef-client", "iac", "--why-run"),
+    ("puppet", "iac", "agent --noop"),
+    ("kubectl", "infra", "get / apply --dry-run=client"),
+    ("helm", "infra", "template / lint"),
+    ("podman", "containers", "ps / inspect"),
+    ("docker", "containers", "ps / inspect"),
+    ("go", "build", "test ./... / vet ./..."),
+    ("cargo", "build", "check / test --locked"),
+    ("git", "vcs", "status / diff"),
+    ("code", "ide", "code --status"),
+    ("cursor", "ide", "cursor --status"),
+    ("zed", "ide", "zed --version"),
+    ("nvim", "ide", "nvim --headless"),
+)
+
+
+def discover_infra_tools(category: str | None = None) -> dict[str, Any]:
+    """Read-only discovery of installed orchestration, IaC, IDE, and build CLIs with safe dry-run guidance."""
+    cat_filter = (category or "").strip().lower()
+    available: list[dict[str, str]] = []
+    missing: list[str] = []
+    for binary, cat, safe_mode in _INFRA_TOOL_CATALOG:
+        if cat_filter and cat != cat_filter:
+            continue
+        found = shutil.which(binary)
+        if found:
+            available.append({"name": binary, "category": cat, "path": found, "safe_dry_run": safe_mode})
+        else:
+            missing.append(binary)
+    return {
+        "ok": True,
+        "category": cat_filter or "all",
+        "available_count": len(available),
+        "available": available,
+        "missing": missing,
     }
 
 
@@ -1036,6 +1096,33 @@ MCP_TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "registry_read_agent",
+        "description": "Safely read a discovered local agent definition (.md/.toml) by exact name (path-confined).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Agent name returned by registry_search or registry_list."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "registry_infra_tools",
+        "description": "Read-only live discovery of installed orchestration (orca), IaC (ansible, terraform, tofu, chef, puppet), IDE, and build CLIs with mandatory dry-run flags.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["orchestration", "iac", "infra", "containers", "build", "vcs", "ide"],
+                    "description": "Optional category filter.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "memory_remember",
         "description": "Persist a durable user or project fact across sessions in local SQLite FTS5 memory (0 VRAM).",
         "inputSchema": {
@@ -1165,6 +1252,10 @@ def handle_mcp_request(req: dict[str, Any], paths: RegistryPaths | None = None) 
                 out = verify_registry(p)
             elif name == "registry_read_skill":
                 out = read_skill_content(p, str(args.get("name", "")))
+            elif name == "registry_read_agent":
+                out = read_agent_content(p, str(args.get("name", "")))
+            elif name == "registry_infra_tools":
+                out = discover_infra_tools(category=args.get("category"))
             elif name == "memory_remember":
                 out = memory_remember(p, str(args.get("key", "")), str(args.get("fact", "")), str(args.get("tags", "")))
             elif name == "memory_recall":
@@ -1280,6 +1371,12 @@ def main(argv: list[str] | None = None) -> int:
     p_read = sub.add_parser("skill-read", help="Read SKILL.md for a discovered skill")
     p_read.add_argument("name")
 
+    p_aread = sub.add_parser("agent-read", help="Read agent definition for a discovered agent")
+    p_aread.add_argument("name")
+
+    p_infra = sub.add_parser("infra", help="Discover installed orchestration, IaC, IDE, and build CLIs")
+    p_infra.add_argument("--category", default=None)
+
     p_reg = sub.add_parser("mcp-register", help="Safely register an MCP server in mcp.json")
     p_reg.add_argument("name")
     p_reg.add_argument("command")
@@ -1326,6 +1423,14 @@ def main(argv: list[str] | None = None) -> int:
         res = read_skill_content(paths, args.name)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res["ok"] else 1
+    if args.cmd == "agent-read":
+        res = read_agent_content(paths, args.name)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "infra":
+        res = discover_infra_tools(category=args.category)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "mcp-register":
         target = paths.mcp_json_files[0]
         res = register_mcp_server(target, args.name, args.command, args.args, apply=args.apply)

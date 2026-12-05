@@ -744,6 +744,13 @@ class CapriVisionTests(unittest.TestCase):
         self.assertTrue(res.get("escalated_from_ocr"))
         self.assertIn("YouTube", res["text"])
 
+    def test_optimize_image_bytes_skips_double_jpeg_recompression_for_aligned_rgb_jpeg(self) -> None:
+        img = Image.new("RGB", (320, 240), (45, 90, 135))
+        raw = self.mod._pil_to_jpeg_bytes(img, max_dim=1280, quality=82)
+        data_url, meta = self.mod.optimize_image_bytes(raw, max_dim=1280)
+        self.assertEqual(meta["jpeg_bytes"], len(raw), "Aligned RGB JPEG must pass through without lossy re-encoding")
+        self.assertEqual(data_url, "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"))
+
 
 if __name__ == "__main__":
     unittest.main()

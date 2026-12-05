@@ -152,7 +152,7 @@ class ConfigTest(unittest.TestCase):
         on = {k for k in cw.EVENTS if c["event"][k]["enabled"]}
         self.assertEqual(on, {"ci_failed", "approval_waiting", "session_error", "unit_failed", "disk_low", "backup_failed"})
         self.assertEqual(set(cw.EVENTS) - on, {"pr_opened", "pr_merged", "review_requested", "long_turn", "release",
-                                               "battery_low", "gpu_hot", "calendar", "screen_alert", "reminder_due"})
+                                               "battery_low", "gpu_hot", "calendar", "screen_alert", "reminder_due", "orca_worker"})
         self.assertEqual(c["event"]["approval_waiting"]["after_s"], 30)
         self.assertEqual((c["event"]["disk_low"]["min_free_pct"], c["event"]["disk_low"]["min_free_gb"]), (10, 20))
         self.assertEqual(c["safeguards"]["quiet_hours"], "", "quiet hours default off")
@@ -1005,6 +1005,34 @@ class ReminderSourceTest(unittest.TestCase):
         evs4 = src.poll(1500.0)
         self.assertEqual(len(evs4), 1)
         self.assertIn("Konsole", evs4[0].text)
+
+    def test_orca_watch_emits_once_on_worker_completion_or_failure(self):
+        cfg = config('[event.orca_worker]\nenabled = true\nbin = "orca"\n')
+        replies = [
+            (0, json.dumps({"workers": [{"id": "w-1", "role": "Code Reviewer", "status": "running"}]}), ""),
+            (0, json.dumps({"workers": [{"id": "w-1", "role": "Code Reviewer", "status": "completed"}, {"id": "w-2", "role": "Deployer", "status": "failed"}]}), ""),
+            (0, json.dumps({"workers": [{"id": "w-1", "role": "Code Reviewer", "status": "completed"}, {"id": "w-2", "role": "Deployer", "status": "failed"}]}), ""),
+        ]
+        idx = {"n": 0}
+
+        class SeqSys(FakeSys):
+            def run(self, argv, timeout=8, stdin=None):
+                i = min(idx["n"], len(replies) - 1)
+                idx["n"] += 1
+                return replies[i]
+
+        w = cw.Watcher(cfg, sysx=SeqSys(), dry_run=True, state={})
+        src = [s for s in w.sources if s.name == "orca"][0]
+        # 1st poll: running -> silent
+        self.assertEqual(src.poll(1000.0), [])
+        # 2nd poll: w-1 completed, w-2 failed -> 2 events
+        evs = src.poll(1020.0)
+        self.assertEqual(len(evs), 2)
+        self.assertEqual({e.kind for e in evs}, {"orca_worker"})
+        self.assertTrue(any("completed" in e.text for e in evs))
+        self.assertTrue(any("failed" in e.text and e.level for e in evs))
+        # 3rd poll: unchanged terminal states -> no duplicate spam
+        self.assertEqual(src.poll(1040.0), [])
 
 
 if __name__ == "__main__":

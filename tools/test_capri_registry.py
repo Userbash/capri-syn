@@ -438,6 +438,30 @@ class CapriRegistryTests(unittest.TestCase):
             self.assertTrue(sess_file.exists(), "GC must NEVER touch sessions/")
             self.assertTrue(mem_file.exists(), "GC must NEVER touch memory/")
 
+    def test_read_agent_content_path_confined_and_infra_tool_discovery_mcp(self) -> None:
+        mod = self.mod
+        with tempfile.TemporaryDirectory() as td:
+            paths = self._build_fixture_env(Path(td))
+            mod.refresh_registry(paths)
+            res = mod.read_agent_content(paths, "code-reviewer")
+            self.assertTrue(res["ok"])
+            self.assertIn("Reviews pull requests", res["content"])
+
+            miss = mod.read_agent_content(paths, "nonexistent-agent")
+            self.assertFalse(miss["ok"])
+
+            infra = mod.discover_infra_tools()
+            self.assertTrue(infra["ok"])
+            self.assertIsInstance(infra["available"], list)
+            # Every discovered IaC/infra tool includes safe dry-run guidance
+            for item in infra["available"]:
+                self.assertTrue(item.get("safe_dry_run"))
+
+            # Verify MCP exposure for registry_read_agent and registry_infra_tools
+            listed = mod.handle_mcp_request({"jsonrpc": "2.0", "id": 30, "method": "tools/list"}, paths=paths)
+            names = {t["name"] for t in listed["result"]["tools"]}
+            self.assertTrue({"registry_read_agent", "registry_infra_tools"}.issubset(names))
+
 
 if __name__ == "__main__":
     unittest.main()

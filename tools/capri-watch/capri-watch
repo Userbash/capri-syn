@@ -96,6 +96,7 @@ DEFAULTS = {
             "min_text_chars": 40,
         },  # local 0-VRAM OCR screen awareness & critical error detector via capri-vision
         "reminder_due": {"enabled": False, "db_path": ""},         # user reminders/timers from capri-registry memory.db
+        "orca_worker": {"enabled": False, "bin": "orca"},          # supervised Orca orchestration worker completions/failures
     },
 }
 
@@ -1048,7 +1049,54 @@ class ReminderSource(Source):
         ]
 
 
-SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar, ScreenAlert, ReminderSource]
+class OrcaWatch(Source):
+    """Non-blocking Orca orchestration worker status watcher (`orca orchestration worker-list --json`)."""
+    name = "orca"
+    kinds = ("orca_worker",)
+    TERMINAL_STATES = {"completed", "done", "succeeded", "failed", "error", "blocked", "needs_approval", "crashed"}
+
+    def poll(self, now):
+        ev_cfg = self.cfg["event"]["orca_worker"]
+        orca_bin = os.path.expanduser(str(ev_cfg.get("bin") or "orca").strip() or "orca")
+        rc, out, _ = self.sys.run([orca_bin, "orchestration", "worker-list", "--json"], timeout=8)
+        if rc != 0 or not out.strip():
+            return []
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return []
+        items = data.get("workers") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(items, list):
+            return []
+
+        prev = self.state.setdefault("workers", {})
+        events = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            wid = str(item.get("id") or item.get("dispatch_id") or item.get("name") or "").strip()
+            status = str(item.get("status") or item.get("state") or "").strip().lower()
+            role = str(item.get("role") or item.get("name") or wid).strip()
+            if not wid or not status:
+                continue
+            old_status = prev.get(wid)
+            prev[wid] = status
+            if status in self.TERMINAL_STATES and old_status != status:
+                events.append(
+                    Ev(
+                        "orca_worker",
+                        f"orca:{self.host}:{wid}:{status}",
+                        f"orca worker {clean(role, 40)} ({wid[:12]}) is {status}",
+                        level=(status in {"failed", "error", "crashed", "blocked", "needs_approval"}),
+                    )
+                )
+        if len(prev) > 128:
+            for k in list(prev.keys())[: len(prev) - 64]:
+                prev.pop(k, None)
+        return events
+
+
+SOURCES = [GitHub, Daemon, Units, Disk, Backup, Battery, Gpu, Calendar, ScreenAlert, ReminderSource, OrcaWatch]
 
 # ─── the watcher: dedupe, bundling, gates, delivery ────────────────────────────────────────
 

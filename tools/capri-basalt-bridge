@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import difflib
 import hashlib
 import http.client
 import http.server
@@ -71,7 +72,7 @@ _TRIM_ANCHOR: str | None = None
 _TRIM_ANCHORS: OrderedDict[str, str] = OrderedDict()
 _TRIM_ANCHORS_MAX = 32
 _TOKEN_CACHE_LOCK = threading.Lock()
-_TOKEN_CACHE: dict[str, int] = {}
+_TOKEN_CACHE: OrderedDict[str, int] = OrderedDict()
 _TOKEN_CACHE_MAX = 4096
 _VISION_CACHE_LOCK = threading.Lock()
 _VISION_DESC_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -108,13 +109,39 @@ _VISUAL_DETAIL_RE = re.compile(
 )
 _MIXED_SCRIPT_RE = re.compile(r"(?=.*[A-Za-z])(?=.*[А-Яа-яЁё])[A-Za-zА-Яа-яЁё]{3,}")
 _REAL_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
+_SCREEN_NEGATE_RE = re.compile(
+    r"(не\s+(?:на\s+|про\s+)?экран\w*|не\s+смотр\w*\s+(?:на\s+)?экран|без\s+экрана|хватит\s+про\s+экран|отстань\s+от\s+экрана)",
+    re.IGNORECASE,
+)
+_WEB_SEARCH_RE = re.compile(
+    r"(в\s+интернет\w*|веб[- ]?поиск\w*|ве\s+поиск\w*|погугл\w*|в\s+сети|в\s+гугл\w*|"
+    r"поищи\b|найди\s+(?:мне|про|в\s+интернет\w*|в\s+сети|информац\w*|новост\w*|кто\s+такой|что\s+такое)|"
+    r"search\s+(?:the\s+)?web|google\s+)",
+    re.IGNORECASE,
+)
+_CONTEXT_RESET_RE = re.compile(
+    r"(сброс\w*\s+контекст\w*|очист\w*\s+контекст\w*|новый\s+(?:диалог|разговор|чат)|"
+    r"забудь\s+(?:предыдущ\w*|разговор|контекст|прошл\w*)|с\s+чистого\s+листа|reset\s+context|new\s+chat)",
+    re.IGNORECASE,
+)
+_VISION_NAV_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:а\s+)?(?:дальше|следующ\w*|обнови\w*|вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это)|что\s+внутри|что\s+теперь|а\s+сейчас|ну[,\s]+давай|давай)\b",
+    re.IGNORECASE,
+)
+AUTO_WEB_SEARCH_ENABLED = os.environ.get("CAPRI_BASALT_AUTO_WEB", "1").strip().lower() not in ("0", "false", "no", "off")
+AUTO_WEB_SEARCH_BIN = os.path.expanduser(os.environ.get("CAPRI_WEB_SEARCH_BIN", "basalt-worker"))
+AUTO_WEB_SEARCH_TIMEOUT_S = max(2.0, min(20.0, float(os.environ.get("CAPRI_BASALT_AUTO_WEB_TIMEOUT", "12.0"))))
+_AUTO_WEB_TAG = "[Авто-веб-поиск:"
+DEFAULT_FREQ_PENALTY = max(0.0, min(1.0, float(os.environ.get("CAPRI_BASALT_FREQ_PENALTY", "0.15"))))
+DEFAULT_PRES_PENALTY = max(0.0, min(1.0, float(os.environ.get("CAPRI_BASALT_PRES_PENALTY", "0.15"))))
+_STALE_WATCH_EVENT_RE = re.compile(r'<event\b[^>]*source="watch:screen_alert"[^>]*>', re.IGNORECASE)
 _SCREEN_QUERY_RE = re.compile(
-    r"(экран\w*|диспле\w*|монитор\w*|рабоч\w*\s+стол\w*|посмотр\w*|смотр\w*|глян\w*|взглян\w*|видиш\w*|озвуч\w*|"
-    r"читай\w*|прочитай\w*|что\s+(?:тут|там|открыто|происходит|это|за\s+элемент|внутри|я\s+сейчас)|"
-    r"вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это|на\s+экране)|обнов\w*|дальше|следующ\w*|переключ\w*|сменил\w*|"
-    r"скрин\w*|сним\w*|кадр\w*|вижн|vision|ссылк\w*|кнопк\w*|окн[оаеу]|браузер\w*|сайт\w*|элемент\w*|покаж\w*|"
-    r"открой\s+глаза|ролик\w*|видео\w*|тикток\w*|tiktok|ютуб\w*|youtube|"
-    r"screen|display|monitor|screenshot|refresh|next\s+video|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at|read\s+screen)",
+    r"(экран\w*|диспле\w*|монитор\w*|рабоч\w*\s+стол\w*|посмотр\w*\s+(?:на\s+)?(?:экран|диспле|монитор|сюда|ролик|видео|окно)|"
+    r"глян\w*\s+(?:на\s+)?(?:экран|сюда|ролик|видео|окно)|взглян\w*|что\s+(?:ты\s+)?видиш\w*|озвуч\w*\s+(?:экран|что\s+видиш)|"
+    r"читай\s+экран|прочитай\s+(?:экран|с\s+экрана)|что\s+(?:тут|там|открыто|происходит|за\s+элемент|внутри|я\s+сейчас\s+смотр)|"
+    r"вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это|на\s+экране)|обнов\w*\s*(?:экран|кадр|скрин)?|дальше|следующ\w*\s+(?:ролик|видео|кадр)|"
+    r"переключ\w*|сменил\w*|скрин\w*|сним\w*\s+экран|кадр\w*|вижн|vision|открой\s+глаза|"
+    r"screen|display|monitor|screenshot|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at\s+(?:my\s+|the\s+)?screen|read\s+screen)",
     re.IGNORECASE,
 )
 _SENSITIVE_WIN_RE = re.compile(
@@ -455,16 +482,18 @@ def _estimate_tokens(obj: Any) -> int:
     key = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()
     with _TOKEN_CACHE_LOCK:
         cached = _TOKEN_CACHE.get(key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            _TOKEN_CACHE.move_to_end(key)
+            return cached
     if _TIKTOKEN_ENC is not None:
         count = max(1, len(_TIKTOKEN_ENC.encode(raw, disallowed_special=())))
     else:
         count = max(1, int(len(raw) / 2.2))
     with _TOKEN_CACHE_LOCK:
-        if len(_TOKEN_CACHE) >= _TOKEN_CACHE_MAX:
-            _TOKEN_CACHE.clear()
         _TOKEN_CACHE[key] = count
+        _TOKEN_CACHE.move_to_end(key)
+        while len(_TOKEN_CACHE) > _TOKEN_CACHE_MAX:
+            _TOKEN_CACHE.popitem(last=False)
     return count
 
 
@@ -709,6 +738,95 @@ def _capture_auto_vision_text(ttl_s: float = 0.0, user_prompt: str = "", force_v
     return compact, "RapidOCR"
 
 
+def _clean_voice_wrapper_for_intent(text: str) -> str:
+    """Strip `[voice: ...]` prompt prefix before checking user intent regexes."""
+    return re.sub(r"^\s*\[voice[^\]]*\]\s*", "", text or "", flags=re.IGNORECASE).strip()
+
+
+def _run_auto_web_search(query: str) -> str:
+    """Run local 0-VRAM web search via `basalt-worker search` without touching Basalt KV cache."""
+    cmd_bin = AUTO_WEB_SEARCH_BIN
+    if not os.path.isabs(cmd_bin):
+        resolved = os.path.expanduser(os.path.join("~", ".local", "bin", cmd_bin))
+        if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+            cmd_bin = resolved
+    try:
+        res = subprocess.run(
+            [cmd_bin, "search", query[:180], "--no-optimize", "--max-results", "4"],
+            capture_output=True,
+            text=True,
+            timeout=AUTO_WEB_SEARCH_TIMEOUT_S,
+            check=False,
+        )
+    except Exception:
+        return ""
+    if res.returncode != 0 or not res.stdout.strip():
+        return ""
+    try:
+        data = json.loads(res.stdout)
+    except Exception:
+        return " ".join(res.stdout.split())[:1000]
+    results = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    lines: list[str] = []
+    for item in (results or [])[:4]:
+        if not isinstance(item, dict):
+            continue
+        title = " ".join(str(item.get("title") or "").split())[:100]
+        url = str(item.get("url") or "").strip()
+        snippet = " ".join(str(item.get("snippet") or item.get("content") or "").split())[:180]
+        if title or snippet:
+            lines.append(f"- {title} ({url}): {snippet}" if url else f"- {title}: {snippet}")
+    return "\n".join(lines)[:1200]
+
+
+def auto_inject_web_search(
+    messages: list[dict[str, Any]],
+    search_fn: Any = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Attach live web-search results to the latest user turn when the user explicitly asks to search online."""
+    if not AUTO_WEB_SEARCH_ENABLED and search_fn is None:
+        return messages, False
+    if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
+        return messages, False
+    last_msg = messages[-1]
+    raw_user = _msg_plain_text(last_msg)
+    user_text = _clean_voice_wrapper_for_intent(raw_user)
+    if not user_text or _AUTO_WEB_TAG in raw_user or not _WEB_SEARCH_RE.search(user_text):
+        return messages, False
+    # Build a clean search query, borrowing the previous user turn if the current one is just a search command.
+    q = _WEB_SEARCH_RE.sub(" ", user_text)
+    q = re.sub(r"\b(ну|так|а|не|на|экране|смотри|через|пожалуйста|мне|тогда)\b", " ", q, flags=re.IGNORECASE)
+    q = " ".join(q.split()).strip(" .,!?:;-")
+    if len(q) < 4:
+        for m in reversed(messages[:-1]):
+            if isinstance(m, dict) and m.get("role") == "user":
+                cand = _clean_voice_wrapper_for_intent(_msg_plain_text(m))
+                if cand and len(cand) >= 4 and not _WEB_SEARCH_RE.search(cand):
+                    q = cand[:140]
+                    break
+    if len(q) < 3:
+        return messages, False
+    getter = search_fn or _run_auto_web_search
+    web_text = str(getter(q) or "").strip()
+    if not web_text:
+        return messages, False
+    note = (
+        f"\n{_AUTO_WEB_TAG} запрос «{q}»:\n{web_text}\n"
+        "Ответь пользователю по этим результатам веб-поиска (на русском, без описаний экрана)]"
+    )
+    out = list(messages)
+    upd = dict(last_msg)
+    c = last_msg.get("content")
+    if isinstance(c, str):
+        upd["content"] = c + note
+    elif isinstance(c, list):
+        upd["content"] = list(c) + [{"type": "text", "text": note}]
+    else:
+        return messages, False
+    out[-1] = upd
+    return out, True
+
+
 def auto_inject_screen_context(
     messages: list[dict[str, Any]],
     capture_fn: Any = None,
@@ -719,21 +837,27 @@ def auto_inject_screen_context(
     if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
         return messages, False
     last_msg = messages[-1]
-    user_text = _msg_plain_text(last_msg)
-    if not user_text or _AUTO_VISION_TAG in user_text:
+    raw_user = _msg_plain_text(last_msg)
+    user_text = _clean_voice_wrapper_for_intent(raw_user)
+    if not user_text or _AUTO_VISION_TAG in raw_user:
+        return messages, False
+    # Never hijack web-search requests, context resets, or explicit screen negations.
+    if _SCREEN_NEGATE_RE.search(user_text) or _WEB_SEARCH_RE.search(user_text) or _CONTEXT_RESET_RE.search(user_text):
         return messages, False
     matched = bool(_SCREEN_QUERY_RE.search(user_text))
-    recent_visual_ctx = False
-    for back in (2, 3):
-        if len(messages) >= back and isinstance(messages[-back], dict):
-            prev_txt = _msg_plain_text(messages[-back])
-            if prev_txt and _VISUAL_DETAIL_RE.search(prev_txt):
-                recent_visual_ctx = True
-            if not matched and prev_txt and _SCREEN_QUERY_RE.search(prev_txt) and len(user_text) <= 90:
-                matched = True
+    # Only allow visual follow-up on explicit navigation phrases when the PREVIOUS USER turn (never assistant text!)
+    # was visual — prevents infinite self-feeding vision loops.
+    prev_user_visual = False
+    for m in reversed(messages[:-1]):
+        if isinstance(m, dict) and m.get("role") == "user":
+            pu = _clean_voice_wrapper_for_intent(_msg_plain_text(m))
+            prev_user_visual = bool(pu and (_SCREEN_QUERY_RE.search(pu) or _VISUAL_DETAIL_RE.search(pu)))
+            break
+    if not matched and prev_user_visual and _VISION_NAV_FOLLOWUP_RE.search(user_text):
+        matched = True
     if not matched:
         return messages, False
-    force_vlm = bool(_VISUAL_DETAIL_RE.search(user_text) or recent_visual_ctx)
+    force_vlm = bool(_VISUAL_DETAIL_RE.search(user_text) or (prev_user_visual and _VISION_NAV_FOLLOWUP_RE.search(user_text)))
     if capture_fn is not None:
         raw_cap = capture_fn()
         if isinstance(raw_cap, tuple):
@@ -761,6 +885,66 @@ def auto_inject_screen_context(
         return messages, False
     out[-1] = upd
     return out, True
+
+
+def strip_stale_ephemeral_events(
+    messages: list[dict[str, Any]],
+    keep_tail: int = 2,
+) -> tuple[list[dict[str, Any]], int]:
+    """Ephemeral context compaction: drop stale `watch:screen_alert` events older than `keep_tail` turns
+    so outdated desktop snapshots never accumulate in history and cause attention-rot flashbacks."""
+    if len(messages) <= keep_tail + 1:
+        return messages, 0
+    cutoff = len(messages) - max(1, keep_tail)
+    out: list[dict[str, Any]] = []
+    dropped = 0
+    for idx, m in enumerate(messages):
+        if idx < cutoff and isinstance(m, dict) and m.get("role") == "user":
+            txt = _msg_plain_text(m)
+            if txt and _STALE_WATCH_EVENT_RE.search(txt):
+                dropped += 1
+                continue
+        out.append(m)
+    return (out, dropped) if dropped else (messages, 0)
+
+
+def break_repetition_loops(
+    messages: list[dict[str, Any]],
+    similarity_threshold: float = 0.72,
+    min_chars: int = 24,
+) -> tuple[list[dict[str, Any]], int]:
+    """Lock-free repetition-loop breaker using stdlib `difflib.SequenceMatcher`.
+
+    Detects near-duplicate text-only assistant turns (e.g. a quantized LLM repeating the same screen
+    description across turns) and drops earlier duplicate assistant turns (plus their paired user prompt)
+    so the model cannot few-shot imitate its own stuck loop."""
+    asst_entries: list[tuple[int, str]] = []
+    for idx, m in enumerate(messages):
+        if not isinstance(m, dict) or m.get("role") != "assistant" or m.get("tool_calls"):
+            continue
+        txt = " ".join(_msg_plain_text(m).lower().split())
+        if len(txt) >= min_chars:
+            asst_entries.append((idx, txt))
+    if len(asst_entries) < 2:
+        return messages, 0
+
+    drop_set: set[int] = set()
+    dup_count = 0
+    # Compare each assistant reply against subsequent replies; drop earlier duplicates so newest state wins.
+    for i in range(len(asst_entries) - 1):
+        idx_i, txt_i = asst_entries[i]
+        for j in range(i + 1, min(len(asst_entries), i + 5)):
+            _, txt_j = asst_entries[j]
+            if difflib.SequenceMatcher(None, txt_i, txt_j).ratio() >= similarity_threshold:
+                drop_set.add(idx_i)
+                if idx_i > 0 and isinstance(messages[idx_i - 1], dict) and messages[idx_i - 1].get("role") == "user":
+                    drop_set.add(idx_i - 1)
+                dup_count += 1
+                break
+    if not drop_set:
+        return messages, 0
+    cleaned = [m for idx, m in enumerate(messages) if idx not in drop_set]
+    return cleaned, dup_count
 
 
 def cap_oversized_tool_results(
@@ -974,6 +1158,27 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
 
     sys_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")]
     conv_msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("role") in ("system", "developer"))]
+    if not conv_msgs:
+        return payload, 0
+
+    # Explicit voice/text context reset ("reset context" / "new chat") drops all prior turns immediately.
+    if isinstance(conv_msgs[-1], dict) and conv_msgs[-1].get("role") == "user":
+        last_u = _clean_voice_wrapper_for_intent(_msg_plain_text(conv_msgs[-1]))
+        if last_u and _CONTEXT_RESET_RE.search(last_u) and len(conv_msgs) > 1:
+            global _TRIM_ANCHOR
+            groups_rst = _group_turns(conv_msgs)
+            kept_rst = [groups_rst[-1]]
+            new_anchor_rst = _group_anchor(kept_rst[0])
+            sid_rst = str(payload.get("session_id") or "_default")
+            with _TRIM_ANCHOR_LOCK:
+                if sid_rst == "_default":
+                    _TRIM_ANCHOR = new_anchor_rst
+                _TRIM_ANCHORS[sid_rst] = new_anchor_rst
+                _TRIM_ANCHORS.move_to_end(sid_rst)
+            new_conv_rst = [m for g in kept_rst for m in g]
+            updated_rst = dict(payload)
+            updated_rst["messages"] = sys_msgs + new_conv_rst
+            return updated_rst, len(conv_msgs) - len(new_conv_rst)
 
     tools_cost = _estimate_tokens(payload.get("tools", [])) if payload.get("tools") else 0
     sys_cost = tools_cost + _estimate_tokens(sys_msgs)
@@ -998,7 +1203,6 @@ def trim_messages_for_context(payload: dict[str, Any], budget_tokens: int | None
     # KV-cache-friendly per-session hysteresis: if we already trimmed earlier for this session
     # and keeping from the same anchor turn still fits under `effective_budget`, keep that exact
     # prefix so Basalt reuses KV cache without cross-session clobbering.
-    global _TRIM_ANCHOR
     sid_key = str(payload.get("session_id") or "_default")
     with _TRIM_ANCHOR_LOCK:
         if sid_key == "_default":
@@ -1172,6 +1376,82 @@ def derive_session_id(payload: dict[str, Any], headers: Any) -> str:
     return "capri-kv-" + hashlib.sha256(seed.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
+def preprocess_chat_payload(
+    parsed: dict[str, Any],
+    path: str,
+    headers: Any,
+    upstream: str,
+    log_fn: Callable[..., None],
+) -> dict[str, Any]:
+    """Run lock-free request preprocessing before acquiring INFERENCE_LOCK: model slug rewrite,
+    sampling guards, multimodal resolution, context hygiene, loop breaking, memory/web/vision
+    enrichment, and 64K sliding-window trim."""
+    if isinstance(parsed.get("model"), str):
+        parsed["model"] = resolve_raw_model(parsed["model"], upstream)
+    if FORCE_REASONING_EFFORT and path.startswith("/v1/chat/completions"):
+        parsed["reasoning_effort"] = FORCE_REASONING_EFFORT
+    # Stabilize KV-cache prefix reuse on Basalt (parallel=1) via deterministic session_id + cache_prompt,
+    # while respecting explicit ephemeral callers (`cache_prompt: false`).
+    if path.startswith("/v1/chat/completions") or path.startswith("/v1/completions"):
+        if parsed.get("cache_prompt") is not False:
+            parsed.setdefault("session_id", derive_session_id(parsed, headers))
+            parsed.setdefault("cache_prompt", True)
+        if DEFAULT_FREQ_PENALTY > 0.0:
+            parsed.setdefault("frequency_penalty", DEFAULT_FREQ_PENALTY)
+        if DEFAULT_PRES_PENALTY > 0.0:
+            parsed.setdefault("presence_penalty", DEFAULT_PRES_PENALTY)
+    if not upstream_supports_native_vision(upstream):
+        parsed, img_count = resolve_multimodal_images(parsed)
+        if img_count:
+            log_fn("vision middleware: resolved %d image(s) for text-only upstream", img_count)
+    if isinstance(parsed.get("messages"), list):
+        stale_msgs, stale_dropped = strip_stale_ephemeral_events(parsed["messages"])
+        if stale_dropped:
+            parsed["messages"] = stale_msgs
+            log_fn("context hygiene: dropped %d stale ephemeral screen_alert event(s)", stale_dropped)
+        capped_msgs, tool_capped = cap_oversized_tool_results(parsed["messages"])
+        if tool_capped:
+            parsed["messages"] = capped_msgs
+            log_fn("kv guard: capped %d oversized tool output(s)", tool_capped)
+        voice_cleaned, voice_stripped = strip_echoed_voice_tags(parsed["messages"])
+        if voice_stripped:
+            parsed["messages"] = voice_cleaned
+            log_fn("voice guard: stripped %d echoed [voice:] assistant prefix(es)", voice_stripped)
+        loop_msgs, loop_dropped = break_repetition_loops(parsed["messages"])
+        if loop_dropped:
+            parsed["messages"] = loop_msgs
+            parsed["frequency_penalty"] = max(float(parsed.get("frequency_penalty") or 0.0), 0.25)
+            parsed["presence_penalty"] = max(float(parsed.get("presence_penalty") or 0.0), 0.25)
+            log_fn("loop breaker: stripped %d repetitive assistant turn(s)", loop_dropped)
+        cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
+        if degen_dropped:
+            parsed["messages"] = cleaned_msgs
+            parsed = apply_degeneration_recovery(parsed, degen_dropped)
+            log_fn("anti-degeneration guard: stripped %d broken short assistant turns and rotated KV slot", degen_dropped)
+        if parsed.get("cache_prompt") is not False:
+            mem_msgs, mem_count = inject_durable_memory(parsed["messages"])
+            if mem_count:
+                parsed["messages"] = mem_msgs
+            try:
+                web_msgs, web_added = auto_inject_web_search(parsed["messages"])
+                if web_added:
+                    parsed["messages"] = web_msgs
+                    log_fn("auto-web: injected live 0-VRAM web search results into latest user turn")
+            except Exception as web_exc:
+                log_fn("auto-web warning: %s", web_exc)
+            try:
+                vis_msgs, vis_added = auto_inject_screen_context(parsed["messages"])
+                if vis_added:
+                    parsed["messages"] = vis_msgs
+                    log_fn("auto-vision: injected fresh live screen context into latest user turn")
+            except Exception as vis_exc:
+                log_fn("auto-vision warning: %s", vis_exc)
+    parsed, dropped = trim_messages_for_context(parsed)
+    if dropped:
+        log_fn("context guard: trimmed %d oldest messages to stay under 64K window", dropped)
+    return parsed
+
+
 def make_handler(
     upstream: str,
     max_body_bytes: int = MAX_BODY_BYTES,
@@ -1254,55 +1534,8 @@ def make_handler(
                 try:
                     parsed = json.loads(body.decode("utf-8"))
                     if isinstance(parsed, dict):
-                        if isinstance(parsed.get("model"), str):
-                            parsed["model"] = resolve_raw_model(parsed["model"], upstream)
-                        if FORCE_REASONING_EFFORT and self.path.startswith("/v1/chat/completions"):
-                            parsed["reasoning_effort"] = FORCE_REASONING_EFFORT
-                        # Stabilize KV-cache prefix reuse on Basalt (parallel=1) via deterministic session_id + cache_prompt,
-                        # while respecting explicit ephemeral callers (`cache_prompt: false`).
-                        if self.path.startswith("/v1/chat/completions") or self.path.startswith("/v1/completions"):
-                            if parsed.get("cache_prompt") is not False:
-                                parsed.setdefault("session_id", derive_session_id(parsed, self.headers))
-                                parsed.setdefault("cache_prompt", True)
-                        # If Basalt's active model has native vision (e.g. Inkling 2 Mini), pass images
-                        # straight through; otherwise resolve via external Vision middleware BEFORE INFERENCE_LOCK.
-                        if not upstream_supports_native_vision(upstream):
-                            parsed, img_count = resolve_multimodal_images(parsed)
-                            if img_count:
-                                self.log_message("vision middleware: resolved %d image(s) for text-only upstream", img_count)
-                        if isinstance(parsed.get("messages"), list):
-                            capped_msgs, tool_capped = cap_oversized_tool_results(parsed["messages"])
-                            if tool_capped:
-                                parsed["messages"] = capped_msgs
-                                self.log_message("kv guard: capped %d oversized tool output(s)", tool_capped)
-                            voice_cleaned, voice_stripped = strip_echoed_voice_tags(parsed["messages"])
-                            if voice_stripped:
-                                parsed["messages"] = voice_cleaned
-                                self.log_message("voice guard: stripped %d echoed [voice:] assistant prefix(es)", voice_stripped)
-                            cleaned_msgs, degen_dropped = strip_degenerate_short_turns(parsed["messages"])
-                            if degen_dropped:
-                                parsed["messages"] = cleaned_msgs
-                                parsed = apply_degeneration_recovery(parsed, degen_dropped)
-                                self.log_message(
-                                    "anti-degeneration guard: stripped %d broken short assistant turns and rotated KV slot",
-                                    degen_dropped,
-                                )
-                            if parsed.get("cache_prompt") is not False:
-                                mem_msgs, mem_count = inject_durable_memory(parsed["messages"])
-                                if mem_count:
-                                    parsed["messages"] = mem_msgs
-                                try:
-                                    vis_msgs, vis_added = auto_inject_screen_context(parsed["messages"])
-                                    if vis_added:
-                                        parsed["messages"] = vis_msgs
-                                        self.log_message("auto-vision: injected fresh live screen context into latest user turn")
-                                except Exception as vis_exc:
-                                    self.log_message("auto-vision warning: %s", vis_exc)
-                        parsed, dropped = trim_messages_for_context(parsed)
-                        if dropped:
-                            self.log_message("context guard: trimmed %d oldest messages to stay under 64K window", dropped)
-                        payload = parsed
-                        body = json.dumps(parsed).encode("utf-8")
+                        payload = preprocess_chat_payload(parsed, self.path, self.headers, upstream, self.log_message)
+                        body = json.dumps(payload).encode("utf-8")
                 except Exception as exc:
                     self.log_message("request preprocess warning: %s", exc)
                 with INFERENCE_LOCK:

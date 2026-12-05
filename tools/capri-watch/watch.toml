@@ -113,3 +113,7 @@ min_text_chars = 40
 [event.reminder_due]
 enabled = false
 db_path = ""
+
+[event.orca_worker]       # supervised Orca orchestration worker completions/failures
+enabled = false
+bin = "orca"

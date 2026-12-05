@@ -843,6 +843,109 @@ class CapriBasaltBridgeTest(unittest.TestCase):
             self.assertIn("СВЕЖИЙ КАДР", out[0]["content"])
             self.assertIn("НЕ повторяй старые ролики", out[0]["content"])
 
+    def test_vision_never_loops_on_assistant_text_or_hijacks_web_search_and_context_reset_works(self) -> None:
+        # 1. Screen negation + web search must NEVER trigger auto-vision
+        neg_msgs = [
+            {"role": "user", "content": "Сергей Соседов"},
+            {"role": "assistant", "content": "Вижу свежий кадр: TikTok на экране."},
+            {"role": "user", "content": "Так не на экране смотри, а в интернете ищи."},
+        ]
+        out_vis, added_vis = bridge.auto_inject_screen_context(neg_msgs, capture_fn=lambda: ("TikTok", "Vision"))
+        self.assertFalse(added_vis, "Screen negation / web search must block auto-vision")
+
+        # 2. Auto-web-search triggers and borrows the topic from the previous user message
+        queries: list[str] = []
+
+        def fake_search(q: str) -> str:
+            queries.append(q)
+            return "- Сергей Соседов — музыкальный критик (https://example.org): биография"
+
+        out_web, added_web = bridge.auto_inject_web_search(neg_msgs, search_fn=fake_search)
+        self.assertTrue(added_web)
+        self.assertEqual(queries, ["Сергей Соседов"])
+        self.assertIn("Авто-веб-поиск", out_web[-1]["content"])
+
+        # 3. Normal non-visual turn after assistant said "Вижу свежий кадр..." must NOT loop into vision!
+        loop_msgs = [
+            {"role": "user", "content": "Ну, ищи через ве поиск."},
+            {"role": "assistant", "content": "Вижу свежий кадр: TikTok на экране."},
+            {"role": "user", "content": "Сергей Беседов."},
+        ]
+        _, added_loop = bridge.auto_inject_screen_context(loop_msgs, capture_fn=lambda: ("TikTok", "Vision"))
+        self.assertFalse(added_loop, "Assistant screen reply must never cause a self-feeding vision loop")
+
+        # 4. Explicit voice/text context reset drops all prior history immediately
+        rst_payload = {
+            "session_id": "capri-reset-test",
+            "messages": [
+                {"role": "system", "content": "Ты Капри."},
+                {"role": "user", "content": "Старый вопрос 1"},
+                {"role": "assistant", "content": "Старый ответ 1"},
+                {"role": "user", "content": "Старый вопрос 2"},
+                {"role": "assistant", "content": "Старый ответ 2"},
+                {"role": "user", "content": "[voice: spoken] Сбрось контекст, начнём с чистого листа."},
+            ],
+        }
+        trimmed, dropped = bridge.trim_messages_for_context(rst_payload)
+        self.assertEqual(dropped, 4)
+        self.assertEqual(len(trimmed["messages"]), 2)
+        self.assertEqual(trimmed["messages"][0]["role"], "system")
+        self.assertIn("Сбрось контекст", trimmed["messages"][1]["content"])
+
+    def test_ephemeral_screen_alert_compaction_and_difflib_repetition_loop_breaker(self) -> None:
+        # 1. Stale watch:screen_alert events older than keep_tail are dropped while recent ones stay
+        ev_msgs = [
+            {"role": "system", "content": "Ты Капри."},
+            {"role": "user", "content": '<event id="1" source="watch:screen_alert">[watch] old screen 1</event>'},
+            {"role": "assistant", "content": "Ок, вижу."},
+            {"role": "user", "content": "Как дела?"},
+            {"role": "assistant", "content": "Отлично!"},
+            {"role": "user", "content": '<event id="2" source="watch:screen_alert">[watch] fresh screen 2</event>'},
+        ]
+        compacted, dropped_ev = bridge.strip_stale_ephemeral_events(ev_msgs, keep_tail=2)
+        self.assertEqual(dropped_ev, 1)
+        self.assertNotIn("old screen 1", json.dumps(compacted, ensure_ascii=False))
+        self.assertIn("fresh screen 2", json.dumps(compacted, ensure_ascii=False))
+
+        # 2. difflib.SequenceMatcher repetition-loop breaker drops earlier duplicate assistant turns
+        loop_msgs = [
+            {"role": "system", "content": "Ты Капри."},
+            {"role": "user", "content": "Дальше, вот это что?"},
+            {"role": "assistant", "content": "Смотрю. Ролик Лемми Хэнговер в TikTok: женщина с платком в деревянной комнате, рядом комод."},
+            {"role": "user", "content": "Обнови экран"},
+            {"role": "assistant", "content": "Смотрю. Ролик Лемми Хэнговер в TikTok: женщина с платком в деревянной комнате, рядом комод и бумаги."},
+            {"role": "user", "content": "Найди погоду в интернете"},
+        ]
+        cleaned, dup_cnt = bridge.break_repetition_loops(loop_msgs)
+        self.assertEqual(dup_cnt, 1)
+        # Earlier duplicate turn is dropped; newest state and latest user prompt remain intact
+        self.assertEqual(len(cleaned), 4)
+        self.assertIn("Найди погоду", cleaned[-1]["content"])
+
+    def test_run_auto_web_search_uses_no_optimize_and_max_results_flags(self) -> None:
+        from unittest import mock
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            cp.stdout = json.dumps({
+                "results": [
+                    {"title": "Test Result", "url": "https://example.org", "snippet": "Verified live search."}
+                ]
+            })
+            return cp
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            txt = bridge._run_auto_web_search("Сергей Соседов")
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--no-optimize", seen_cmds[0])
+        self.assertIn("--max-results", seen_cmds[0])
+        self.assertNotIn("--limit", seen_cmds[0])
+        self.assertIn("Test Result", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

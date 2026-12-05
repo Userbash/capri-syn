@@ -37,6 +37,7 @@ import ast
 import concurrent.futures
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -125,11 +126,39 @@ ALLOWED_ELEVATE_COMMANDS = {
     "flatpak",
     "firewall-cmd",
     "dnf",
+    "apt",
+    "apt-get",
+    "pacman",
+    "zypper",
+    "apk",
     "nmcli",
     "resolvectl",
     "timedatectl",
     "hostnamectl",
+    "ufw",
+    "tailscale",
 }
+
+_ELEVATE_MAX_ARGS = 24
+_ELEVATE_MAX_ARG_LEN = 256
+_ELEVATE_MAX_TOTAL_LEN = 1024
+_ELEVATE_SYSTEMCTL_SUBCMDS = frozenset({
+    "status", "restart", "reload", "start", "stop",
+    "is-active", "is-failed", "daemon-reload", "list-units", "list-timers", "show",
+})
+_ELEVATE_RPM_OSTREE_SUBCMDS = frozenset({"status", "upgrade", "cleanup", "db"})
+_ELEVATE_UJUST_SUBCMDS = frozenset({"update", "check", "--list"})
+_ELEVATE_UFW_SUBCMDS = frozenset({"status", "enable", "disable", "reload", "allow", "deny"})
+_ELEVATE_TAILSCALE_SUBCMDS = frozenset({"status", "up", "down", "netcheck", "ping"})
+_ELEVATE_BLOCKED_FLAG_PREFIXES = (
+    "-o", "--option", "-c", "--config", "--setopt", "--root",
+    "--installroot", "--admindir", "--hookdir", "--justfile",
+    "--host", "--machine", "--pager", "--scriptlet",
+)
+_ELEVATE_STRIP_ENV_KEYS = (
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "PYTHONPATH",
+    "PYTHONSTARTUP", "EDITOR", "VISUAL", "LESSOPEN", "LESSCLOSE",
+)
 
 UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
 
@@ -470,6 +499,96 @@ def cmd_services(args: list[str]) -> int:
     return 2
 
 
+def _ensure_gui_session_env() -> dict[str, str]:
+    """Build a sanitized GUI session environment for `pkexec` / `notify-send` with pager/linker hardening."""
+    env = {k: v for k, v in os.environ.items() if k not in _ELEVATE_STRIP_ENV_KEYS}
+    env["PAGER"] = "/bin/cat"
+    env["SYSTEMD_PAGER"] = ""
+    env["SYSTEMD_PAGERSECURE"] = "1"
+    uid = os.getuid()
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
+    if Path(runtime_dir).is_dir():
+        env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+        bus_sock = Path(runtime_dir) / "bus"
+        if bus_sock.exists():
+            env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_sock}")
+        if not env.get("WAYLAND_DISPLAY"):
+            for cand in sorted(Path(runtime_dir).glob("wayland-*")):
+                if not cand.name.endswith(".lock"):
+                    env["WAYLAND_DISPLAY"] = cand.name
+                    break
+    return env
+
+
+def validate_elevate_argv(cmd_args: list[str]) -> tuple[list[str] | None, str | None]:
+    """Strictly validate and harden an elevated admin argv against GTFOBins, path spoofing, and flag smuggling."""
+    if not cmd_args or not str(cmd_args[0]).strip():
+        return None, "Empty command argv"
+    if len(cmd_args) > _ELEVATE_MAX_ARGS:
+        return None, f"Refused: too many arguments ({len(cmd_args)} > {_ELEVATE_MAX_ARGS})"
+    total_len = 0
+    cleaned: list[str] = []
+    for raw in cmd_args:
+        tok = str(raw)
+        if not tok or "\x00" in tok or "\n" in tok or "\r" in tok:
+            return None, "Refused: control characters or null bytes in elevated argv"
+        if len(tok) > _ELEVATE_MAX_ARG_LEN:
+            return None, f"Refused: argument exceeds {_ELEVATE_MAX_ARG_LEN} chars"
+        total_len += len(tok)
+        cleaned.append(tok)
+    if total_len > _ELEVATE_MAX_TOTAL_LEN:
+        return None, f"Refused: total command length exceeds {_ELEVATE_MAX_TOTAL_LEN} chars"
+
+    prog = cleaned[0]
+    if "/" in prog or "\\" in prog or prog.startswith("."):
+        return None, f"Refused: elevated command must be a bare executable name (got '{prog}')"
+    if prog not in ALLOWED_ELEVATE_COMMANDS:
+        return None, f"Refused: '{prog}' is not in the safe elevation allowlist ({', '.join(sorted(ALLOWED_ELEVATE_COMMANDS))})"
+
+    for tok in cleaned[1:]:
+        low = tok.lower()
+        if ".." in tok:
+            return None, f"Refused: path traversal token '{tok}' in elevated argv"
+        if any(low == pref or low.startswith(pref + "=") for pref in _ELEVATE_BLOCKED_FLAG_PREFIXES):
+            return None, f"Refused: blocked GTFOBins/override flag '{tok}'"
+        if prog in ("apt", "apt-get", "dnf", "pacman", "zypper", "apk") and low in ("-h", "-m"):
+            continue
+        if prog == "systemctl" and low in ("-h", "-m"):
+            return None, f"Refused: remote/machine flag '{tok}' blocked for systemctl"
+        if prog == "ujust" and low in ("-f", "-d"):
+            return None, f"Refused: custom justfile flag '{tok}' blocked for ujust"
+
+    if prog == "systemctl":
+        pos = [a for a in cleaned[1:] if not a.startswith("-")]
+        if not pos or pos[0].lower() not in _ELEVATE_SYSTEMCTL_SUBCMDS:
+            return None, f"Refused: systemctl subcommand must be one of {sorted(_ELEVATE_SYSTEMCTL_SUBCMDS)}"
+        for tok in pos[1:]:
+            if _is_protected_unit(tok):
+                return None, f"Refused: '{tok}' is a protected critical unit"
+        if "--no-pager" not in cleaned:
+            cleaned.append("--no-pager")
+    elif prog == "journalctl":
+        if "--no-pager" not in cleaned:
+            cleaned.append("--no-pager")
+    elif prog == "rpm-ostree":
+        pos = [a for a in cleaned[1:] if not a.startswith("-")]
+        if not pos or pos[0].lower() not in _ELEVATE_RPM_OSTREE_SUBCMDS:
+            return None, f"Refused: rpm-ostree subcommand must be one of {sorted(_ELEVATE_RPM_OSTREE_SUBCMDS)}"
+    elif prog == "ujust":
+        if len(cleaned) < 2 or cleaned[1].lower() not in _ELEVATE_UJUST_SUBCMDS:
+            return None, f"Refused: ujust target must be one of {sorted(_ELEVATE_UJUST_SUBCMDS)}"
+    elif prog == "ufw":
+        pos = [a for a in cleaned[1:] if not a.startswith("-")]
+        if not pos or pos[0].lower() not in _ELEVATE_UFW_SUBCMDS:
+            return None, f"Refused: ufw subcommand must be one of {sorted(_ELEVATE_UFW_SUBCMDS)}"
+    elif prog == "tailscale":
+        pos = [a for a in cleaned[1:] if not a.startswith("-")]
+        if not pos or pos[0].lower() not in _ELEVATE_TAILSCALE_SUBCMDS:
+            return None, f"Refused: tailscale subcommand must be one of {sorted(_ELEVATE_TAILSCALE_SUBCMDS)}"
+
+    return cleaned, None
+
+
 def cmd_elevate(args: list[str]) -> int:
     """Run an allowlisted administrative Linux command via the desktop Polkit GUI dialog (`pkexec`)
     or `sudo -A` (`ksshaskpass`), preceded by a desktop notification. Never reads passwords from chat."""
@@ -477,26 +596,19 @@ def cmd_elevate(args: list[str]) -> int:
         print("usage: capri-pc elevate <allowed_cmd> [args...] [--apply]", file=sys.stderr)
         return 2
     apply = "--apply" in args
-    cmd_args = [a for a in args if a != "--apply"]
-    if not cmd_args:
+    raw_args = [a for a in args if a != "--apply"]
+    if not raw_args:
         print("usage: capri-pc elevate <allowed_cmd> [args...] [--apply]", file=sys.stderr)
         return 2
-    prog = Path(cmd_args[0]).name
-    if prog not in ALLOWED_ELEVATE_COMMANDS:
-        print(
-            f"refused: '{prog}' is not in the safe elevation allowlist ({', '.join(sorted(ALLOWED_ELEVATE_COMMANDS))})",
-            file=sys.stderr,
-        )
+    cmd_args, err = validate_elevate_argv(raw_args)
+    if err or cmd_args is None:
+        print(err or "refused: invalid elevated command", file=sys.stderr)
         return 3
-    if prog == "systemctl":
-        for tok in cmd_args[1:]:
-            if not tok.startswith("-") and _is_protected_unit(tok):
-                print(f"refused: '{tok}' is a protected critical unit", file=sys.stderr)
-                return 3
     summary = " ".join(cmd_args)
     if not apply:
         print(f"dry-run [elevate]: would request Polkit GUI auth for `{summary}` (pass --apply to execute)")
         return 0
+    gui_env = _ensure_gui_session_env()
     if shutil.which("notify-send"):
         _run(
             [
@@ -513,7 +625,7 @@ def cmd_elevate(args: list[str]) -> int:
     if shutil.which("pkexec"):
         r = _run(["pkexec", *cmd_args], timeout=120.0)
     elif shutil.which("sudo") and shutil.which("ksshaskpass"):
-        env = os.environ.copy()
+        env = dict(gui_env)
         env["SUDO_ASKPASS"] = shutil.which("ksshaskpass") or "/usr/bin/ksshaskpass"
         r = subprocess.run(["sudo", "-A", *cmd_args], env=env, capture_output=True, text=True, timeout=120.0, check=False)
     else:
@@ -976,9 +1088,9 @@ def read_proc_starttime(pid: int) -> str | None:
         return None
 
 
-def terminate_pid_safe(pid: int, expected_starttime: str | None) -> bool:
-    """Send SIGTERM via `pidfd_open` + `pidfd_send_signal` only if kernel `starttime` still matches."""
-    if pid <= 1 or not expected_starttime:
+def terminate_pid_safe(pid: int, expected_starttime: str | None, sig: int = signal.SIGTERM) -> bool:
+    """Send SIGTERM or SIGKILL via `pidfd_open` + `pidfd_send_signal` only if kernel `starttime` still matches."""
+    if pid <= 1 or not expected_starttime or sig not in (signal.SIGTERM, signal.SIGKILL):
         return False
     cur_start = read_proc_starttime(pid)
     if cur_start != expected_starttime:
@@ -991,7 +1103,7 @@ def terminate_pid_safe(pid: int, expected_starttime: str | None) -> bool:
             fd = int(pidfd_open(pid))
             if read_proc_starttime(pid) != expected_starttime:
                 return False
-            pidfd_send(fd, signal.SIGTERM)
+            pidfd_send(fd, sig)
             return True
         except OSError:
             return False
@@ -1002,7 +1114,7 @@ def terminate_pid_safe(pid: int, expected_starttime: str | None) -> bool:
                 except OSError:
                     pass
     try:
-        os.kill(pid, signal.SIGTERM)
+        os.kill(pid, sig)
         return True
     except OSError:
         return False
@@ -1164,6 +1276,1262 @@ def cmd_job(args: list[str]) -> int:
     return 2
 
 
+def _run_update_cmd(cmd: list[str], timeout: float = 45.0) -> dict[str, Any]:
+    """Run one package-manager command safely (no shell=True) and return bounded structured output."""
+    try:
+        res = _run(cmd, timeout=timeout)
+        return {
+            "cmd": cmd,
+            "returncode": res.returncode,
+            "stdout": (res.stdout or "").strip()[:4000],
+            "stderr": (res.stderr or "").strip()[:1000],
+        }
+    except subprocess.TimeoutExpired:
+        return {"cmd": cmd, "returncode": 124, "stdout": "", "stderr": f"timeout after {timeout}s"}
+    except Exception as exc:
+        return {"cmd": cmd, "returncode": 1, "stdout": "", "stderr": str(exc)}
+
+
+def check_linux_updates(scope: str = "all") -> dict[str, Any]:
+    """Read-only check for available Linux updates across Flatpak, rpm-ostree/Bazzite, Homebrew, dnf, or apt."""
+    eff_scope = scope.strip().lower() if scope else "all"
+    if eff_scope not in ("all", "flatpak", "os", "brew"):
+        return {"ok": False, "error": f"Invalid update scope: {scope} (use all|flatpak|os|brew)"}
+
+    checks: dict[str, Any] = {}
+    if eff_scope in ("all", "flatpak") and shutil.which("flatpak"):
+        r = _run_update_cmd(["flatpak", "remote-ls", "--updates", "--columns=application,version"], timeout=25.0)
+        lines = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
+        checks["flatpak"] = {"ok": r["returncode"] == 0, "count": len(lines), "updates": lines[:40], "stderr": r["stderr"]}
+
+    if eff_scope in ("all", "os"):
+        if shutil.which("rpm-ostree"):
+            r = _run_update_cmd(["rpm-ostree", "upgrade", "--check"], timeout=35.0)
+            has_upd = "AvailableUpdate:" in r["stdout"] or "Diff:" in r["stdout"]
+            checks["rpm-ostree"] = {"ok": r["returncode"] in (0, 77), "available": has_upd, "output": r["stdout"][:1500], "stderr": r["stderr"]}
+        elif shutil.which("dnf"):
+            r = _run_update_cmd(["dnf", "check-update", "-q"], timeout=35.0)
+            lines = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
+            checks["dnf"] = {"ok": r["returncode"] in (0, 100), "available": r["returncode"] == 100, "count": len(lines), "updates": lines[:40]}
+        elif shutil.which("apt"):
+            r = _run_update_cmd(["apt", "list", "--upgradable"], timeout=25.0)
+            lines = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip() and not ln.startswith("Listing")]
+            checks["apt"] = {"ok": r["returncode"] == 0, "count": len(lines), "updates": lines[:40]}
+
+    if eff_scope in ("all", "brew") and shutil.which("brew"):
+        r = _run_update_cmd(["brew", "outdated", "--quiet"], timeout=25.0)
+        lines = [ln.strip() for ln in r["stdout"].splitlines() if ln.strip()]
+        checks["brew"] = {"ok": r["returncode"] == 0, "count": len(lines), "updates": lines[:40], "stderr": r["stderr"]}
+
+    return {"ok": True, "dry_run": True, "scope": eff_scope, "managers": checks}
+
+
+def apply_linux_updates(scope: str = "flatpak", apply: bool = False) -> dict[str, Any]:
+    """Apply Linux updates (dry-run by default; mutates ONLY when `apply=True`)."""
+    eff_scope = scope.strip().lower() if scope else "flatpak"
+    if eff_scope not in ("all", "flatpak", "os", "brew"):
+        return {"ok": False, "error": f"Invalid update scope: {scope} (use all|flatpak|os|brew)"}
+    if not apply:
+        rep = check_linux_updates(scope=eff_scope)
+        rep["note"] = "Dry-run only. Pass --apply (or apply=true) after user confirmation to install updates."
+        return rep
+
+    results: dict[str, Any] = {}
+    if eff_scope in ("all", "flatpak") and shutil.which("flatpak"):
+        results["flatpak"] = _run_update_cmd(["flatpak", "update", "-y", "--noninteractive"], timeout=180.0)
+    if eff_scope in ("all", "brew") and shutil.which("brew"):
+        results["brew"] = _run_update_cmd(["brew", "upgrade"], timeout=180.0)
+    if eff_scope in ("all", "os"):
+        if shutil.which("rpm-ostree"):
+            results["rpm-ostree"] = _run_update_cmd(["rpm-ostree", "upgrade"], timeout=240.0)
+        elif shutil.which("ujust"):
+            results["ujust"] = _run_update_cmd(["ujust", "update"], timeout=240.0)
+        else:
+            results["os"] = {"returncode": 1, "stdout": "", "stderr": "Use `capri-pc elevate dnf upgrade -y --apply` or `apt upgrade` for root OS updates."}
+
+    all_ok = bool(results) and all(int(v.get("returncode", 1)) == 0 for v in results.values())
+    return {"ok": all_ok, "dry_run": False, "scope": eff_scope, "results": results}
+
+
+def cmd_update(args: list[str]) -> int:
+    """CLI handler for `capri-pc update [all|flatpak|os|brew] [--apply]`."""
+    apply = "--apply" in args
+    pos = [a for a in args if not a.startswith("-")]
+    scope = pos[0] if pos else ("flatpak" if apply else "all")
+    res = apply_linux_updates(scope=scope, apply=apply)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_ZABBIX_KEY_RE = re.compile(r"^[A-Za-z0-9._\[\],:/-]{1,128}$")
+_DISTRO_FAMILY_CMDS: dict[str, dict[str, str]] = {
+    "atomic": {
+        "os_check": "rpm-ostree upgrade --check",
+        "os_update": "rpm-ostree upgrade (or ujust update)",
+        "pkg_install": "flatpak install / brew install / distrobox (avoid mutating /usr)",
+    },
+    "fedora": {
+        "os_check": "dnf check-update",
+        "os_update": "capri-pc elevate dnf upgrade -y --apply",
+        "pkg_install": "capri-pc elevate dnf install <pkg> --apply",
+    },
+    "debian": {
+        "os_check": "apt list --upgradable",
+        "os_update": "capri-pc elevate apt upgrade -y --apply",
+        "pkg_install": "capri-pc elevate apt install <pkg> --apply",
+    },
+    "arch": {
+        "os_check": "checkupdates",
+        "os_update": "capri-pc elevate pacman -Syu --apply",
+        "pkg_install": "capri-pc elevate pacman -S <pkg> --apply",
+    },
+    "suse": {
+        "os_check": "zypper list-updates",
+        "os_update": "capri-pc elevate zypper update --apply",
+        "pkg_install": "capri-pc elevate zypper install <pkg> --apply",
+    },
+    "alpine": {
+        "os_check": "apk list -u",
+        "os_update": "capri-pc elevate apk upgrade --apply",
+        "pkg_install": "capri-pc elevate apk add <pkg> --apply",
+    },
+    "nixos": {
+        "os_check": "nix flake update --dry-run",
+        "os_update": "nixos-rebuild dry-build",
+        "pkg_install": "declarative configuration.nix / flake.nix",
+    },
+}
+
+
+def detect_linux_distro(os_release_override: dict[str, str] | None = None, is_ostree: bool | None = None) -> dict[str, Any]:
+    """Detect Linux distro family, immutability, init/display stack, and adaptive safe package commands via stdlib."""
+    if os_release_override is not None:
+        info = dict(os_release_override)
+    else:
+        try:
+            info = platform.freedesktop_os_release()
+        except OSError:
+            info = {}
+
+    did = str(info.get("ID") or "unknown").lower()
+    id_like = str(info.get("ID_LIKE") or "").lower()
+    ostree = bool(is_ostree) if is_ostree is not None else Path("/run/ostree-booted").exists()
+
+    if ostree or did in ("bazzite", "silverblue", "kinoite", "bluefin", "aurora", "fedora-atomic"):
+        family = "atomic"
+    elif did in ("fedora", "rhel", "centos", "rocky", "almalinux") or "fedora" in id_like or "rhel" in id_like:
+        family = "fedora"
+    elif did in ("debian", "ubuntu", "linuxmint", "pop", "kali") or "debian" in id_like or "ubuntu" in id_like:
+        family = "debian"
+    elif did in ("arch", "manjaro", "cachyos", "endeavouros", "steamos") or "arch" in id_like:
+        family = "arch"
+    elif "suse" in did or "suse" in id_like:
+        family = "suse"
+    elif did == "alpine":
+        family = "alpine"
+    elif did == "nixos":
+        family = "nixos"
+    else:
+        family = "unknown"
+
+    pkg_mgrs = [m for m in ("rpm-ostree", "ujust", "flatpak", "brew", "dnf", "apt", "pacman", "zypper", "apk", "nix") if shutil.which(m)]
+    iac_tools = [t for t in ("ansible-playbook", "terraform", "tofu", "chef-client", "puppet", "zabbix_get", "kubectl", "helm", "orca") if shutil.which(t)]
+    init_sys = "systemd" if Path("/run/systemd/system").is_dir() else ("openrc" if shutil.which("rc-service") else "other")
+    display = os.environ.get("XDG_SESSION_TYPE", "headless").strip() or "headless"
+
+    return {
+        "ok": True,
+        "id": did,
+        "name": str(info.get("PRETTY_NAME") or info.get("NAME") or "Unknown Linux"),
+        "version": str(info.get("VERSION_ID") or ""),
+        "family": family,
+        "immutable_ostree": ostree,
+        "kernel": platform.release(),
+        "arch": platform.machine(),
+        "init_system": init_sys,
+        "display_server": display,
+        "package_managers": pkg_mgrs,
+        "iac_remote_tools": iac_tools,
+        "recommended_commands": _DISTRO_FAMILY_CMDS.get(family, {}),
+    }
+
+
+def inspect_kernel_info(sysctl_keys: list[str] | None = None) -> dict[str, Any]:
+    """Read-only Linux kernel, sysctl, and module diagnostics (zero mutating calls)."""
+    keys = sysctl_keys or [
+        "vm.swappiness",
+        "fs.inotify.max_user_watches",
+        "net.ipv4.ip_forward",
+        "kernel.ostype",
+    ]
+    sysctl_vals: dict[str, str] = {}
+    for k in keys[:16]:
+        if not re.match(r"^[a-z0-9._-]+$", k):
+            continue
+        p = Path("/proc/sys") / k.replace(".", "/")
+        try:
+            if p.is_file():
+                sysctl_vals[k] = p.read_text(encoding="utf-8", errors="replace").strip()[:120]
+        except OSError:
+            pass
+    modules_count = 0
+    try:
+        mod_txt = Path("/proc/modules").read_text(encoding="utf-8", errors="replace")
+        modules_count = len([ln for ln in mod_txt.splitlines() if ln.strip()])
+    except OSError:
+        pass
+    return {
+        "ok": True,
+        "kernel_release": platform.release(),
+        "kernel_version": platform.version()[:160],
+        "arch": platform.machine(),
+        "loaded_modules_count": modules_count,
+        "sysctl": sysctl_vals,
+    }
+
+
+def run_iac_check(
+    tool: str,
+    target: str = ".",
+    action: str = "check",
+    host: str = "",
+    key: str = "",
+) -> dict[str, Any]:
+    """Strictly read-only / dry-run-only IaC and remote-monitoring check (Ansible, Terraform/Tofu, Chef, Puppet, Zabbix).
+
+    Never permits mutating apply/destroy operations; blocks shell metacharacters and invalid targets."""
+    t = tool.strip().lower()
+    act = action.strip().lower()
+    if t not in ("ansible", "terraform", "tofu", "chef", "puppet", "zabbix"):
+        return {"ok": False, "error": f"Unsupported IaC/remote tool: {tool}"}
+    if act in ("apply", "destroy", "delete", "exec", "run"):
+        return {"ok": False, "error": f"Blocked mutating action '{act}': pc_iac_check permits read-only/dry-run checks only"}
+
+    cmd: list[str] = []
+    cwd_path: str | None = None
+    if t == "ansible":
+        if not shutil.which("ansible-playbook"):
+            return {"ok": False, "error": "ansible-playbook is not installed on PATH"}
+        pb = Path(os.path.expanduser(target)).resolve()
+        if not pb.is_file():
+            return {"ok": False, "error": f"Playbook file not found: {target}"}
+        cmd = ["ansible-playbook", str(pb), "--syntax-check"] if act == "syntax" else ["ansible-playbook", str(pb), "--check", "--diff"]
+    elif t in ("terraform", "tofu"):
+        if not shutil.which(t):
+            return {"ok": False, "error": f"{t} is not installed on PATH"}
+        wd = Path(os.path.expanduser(target)).resolve()
+        if not wd.is_dir():
+            return {"ok": False, "error": f"Workspace directory not found: {target}"}
+        cwd_path = str(wd)
+        cmd = [t, "validate", "-no-color"] if act == "validate" else [t, "plan", "-no-color"]
+    elif t == "chef":
+        if not shutil.which("chef-client"):
+            return {"ok": False, "error": "chef-client is not installed on PATH"}
+        cmd = ["chef-client", "--why-run"]
+    elif t == "puppet":
+        if not shutil.which("puppet"):
+            return {"ok": False, "error": "puppet is not installed on PATH"}
+        cmd = ["puppet", "agent", "--noop", "--test"]
+    elif t == "zabbix":
+        if not shutil.which("zabbix_get"):
+            return {"ok": False, "error": "zabbix_get is not installed on PATH"}
+        if not _SAFE_HOST_RE.match(host.strip()) or not _SAFE_ZABBIX_KEY_RE.match(key.strip()):
+            return {"ok": False, "error": "Invalid Zabbix host or metric key"}
+        cmd = ["zabbix_get", "-s", host.strip(), "-k", key.strip()]
+
+    try:
+        res = subprocess.run(cmd, cwd=cwd_path, capture_output=True, text=True, timeout=45.0, check=False)
+        return {
+            "ok": res.returncode == 0,
+            "dry_run": True,
+            "tool": t,
+            "cmd": cmd,
+            "returncode": res.returncode,
+            "stdout": (res.stdout or "").strip()[:4000],
+            "stderr": (res.stderr or "").strip()[:1000],
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "dry_run": True, "tool": t, "cmd": cmd, "error": "timeout after 45s"}
+    except Exception as exc:
+        return {"ok": False, "dry_run": True, "tool": t, "cmd": cmd, "error": str(exc)}
+
+
+def cmd_distro() -> int:
+    print(json.dumps(detect_linux_distro(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_kernel(args: list[str]) -> int:
+    print(json.dumps(inspect_kernel_info(args or None), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_iac(args: list[str]) -> int:
+    if not args:
+        print("usage: capri-pc iac <ansible|terraform|tofu|chef|puppet|zabbix> [target] [--action check|syntax|validate|plan] [--host H] [--key K]", file=sys.stderr)
+        return 2
+    tool = args[0]
+    target, action, host, key = ".", "check", "", ""
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "--action" and i + 1 < len(args):
+            action = args[i + 1]
+            i += 2
+        elif a == "--host" and i + 1 < len(args):
+            host = args[i + 1]
+            i += 2
+        elif a == "--key" and i + 1 < len(args):
+            key = args[i + 1]
+            i += 2
+        elif not a.startswith("-"):
+            target = a
+            i += 1
+        else:
+            i += 1
+    res = run_iac_check(tool=tool, target=target, action=action, host=host, key=key)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+_WORKER_MAX_SLOTS_DEFAULT = 6
+_WORKER_OUTPUT_CAP_BYTES = 256 * 1024
+_SAFE_SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_HARD_BLOCKED_EXES = frozenset({
+    "shutdown", "reboot", "poweroff", "halt", "mkfs", "mkfs.ext4",
+    "mkfs.btrfs", "mkfs.xfs", "fdisk", "parted", "wipefs",
+})
+_MUTATING_EXES = frozenset({
+    "rm", "mv", "chmod", "chown", "install", "tee", "dnf", "apt", "apt-get",
+    "pacman", "zypper", "apk", "pkexec", "sudo", "kill", "pkill", "killall",
+})
+_MUTATING_SUBCMDS: dict[str, frozenset[str]] = {
+    "systemctl": frozenset({"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask", "kill"}),
+    "flatpak": frozenset({"update", "install", "uninstall", "remove", "repair"}),
+    "rpm-ostree": frozenset({"upgrade", "install", "uninstall", "rollback", "rebase", "override", "reset"}),
+    "brew": frozenset({"upgrade", "install", "uninstall", "remove", "reinstall"}),
+    "git": frozenset({"push", "reset", "clean", "commit", "checkout", "rebase", "merge"}),
+    "podman": frozenset({"rm", "rmi", "stop", "kill", "prune", "run", "restart"}),
+    "docker": frozenset({"rm", "rmi", "stop", "kill", "prune", "run", "restart"}),
+    "ujust": frozenset({"update"}),
+}
+
+
+def _validate_worker_argv(argv: list[str]) -> str | None:
+    """Return an error string if argv attempts a catastrophic or protected-target action; otherwise None."""
+    if not argv or not argv[0].strip():
+        return "Empty command argv"
+    exe = Path(argv[0].strip()).name.lower()
+    if exe in _HARD_BLOCKED_EXES or exe.startswith("mkfs."):
+        return f"Blocked destructive executable: '{exe}'"
+    joined = " ".join(argv).lower()
+    if ":(){" in joined or "of=/dev/" in joined:
+        return "Blocked destructive command pattern"
+    if exe == "rm":
+        has_rf = any(a.startswith("-") and ("r" in a.lower() or "f" in a.lower()) for a in argv[1:])
+        for tok in argv[1:]:
+            norm = tok.strip().rstrip("/")
+            if has_rf and (tok.strip() in ("/", "/*", "~", "$HOME") or norm in ("", "/usr", "/etc", "/var", "/home", "/boot")):
+                return f"Blocked catastrophic rm target: '{tok}'"
+    if exe == "systemctl":
+        non_flags = [a.lower() for a in argv[1:] if not a.startswith("-")]
+        if non_flags and non_flags[0] in _MUTATING_SUBCMDS["systemctl"]:
+            for unit in non_flags[1:]:
+                if unit in PROTECTED_UNITS or unit.removesuffix(".service") in PROTECTED_UNITS:
+                    return f"Refused: '{unit}' is a protected system/Capri unit"
+    if exe in ("kill", "pkill", "killall"):
+        for tok in argv[1:]:
+            low = tok.lower()
+            if any(p in low for p in PROTECTED_PROCESSES):
+                return f"Refused: '{tok}' matches a protected system/Capri process"
+    return None
+
+
+def _is_mutating_argv(argv: list[str]) -> bool:
+    """Classify whether argv mutates host/remote state and therefore requires apply=True."""
+    if not argv:
+        return False
+    exe = Path(argv[0].strip()).name.lower()
+    if exe in _MUTATING_EXES:
+        return True
+    if exe == "sed" and any(a == "-i" or a.startswith("-i") for a in argv[1:]):
+        return True
+    sub_set = _MUTATING_SUBCMDS.get(exe)
+    if sub_set is not None:
+        non_flags = [a.lower() for a in argv[1:] if not a.startswith("-")]
+        if non_flags and non_flags[0] in sub_set:
+            return True
+    return False
+
+
+def _build_isolation_prefix(
+    isolation: str,
+    cwd: str,
+    memory_max: str = "2G",
+    tasks_max: int = 128,
+) -> list[str]:
+    """Build optional Linux cgroup v2 (`systemd-run`) and namespace (`bwrap`) isolation prefix."""
+    mode = (isolation or "auto").strip().lower()
+    if mode == "none":
+        return []
+    prefix: list[str] = []
+    if mode in ("auto", "systemd", "strict") and shutil.which("systemd-run") and Path("/run/systemd/system").is_dir():
+        prefix.extend([
+            "systemd-run", "--user", "--scope", "--collect", "--quiet",
+            "-p", f"MemoryMax={memory_max}",
+            "-p", f"TasksMax={max(16, int(tasks_max))}",
+            "--",
+        ])
+    if mode == "strict" and shutil.which("bwrap"):
+        work = str(Path(cwd).resolve())
+        prefix.extend([
+            "bwrap",
+            "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--ro-bind", "/usr", "/usr",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/sbin", "/sbin",
+            "--ro-bind", "/etc", "/etc",
+            "--bind", work, work,
+            "--chdir", work,
+            "--",
+        ])
+    return prefix
+
+
+class WorkerHarness:
+    """Ephemeral 1-task = 1-isolated-worker harness with auto-slot allocation and guaranteed teardown."""
+
+    def __init__(self, state_dir: Path | None = None, max_slots: int = _WORKER_MAX_SLOTS_DEFAULT) -> None:
+        base = state_dir or (Path.home() / ".local" / "state" / "capri-pc" / "workers")
+        self.state_dir = base
+        self.max_slots = max(1, min(16, int(max_slots)))
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.state_dir, 0o700)
+        except OSError:
+            pass
+
+    def _worker_dir(self, worker_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "", worker_id)[:40]
+        return self.state_dir / safe
+
+    def _is_alive(self, pid: int, expected_start: str | None) -> bool:
+        if pid <= 1 or not expected_start:
+            return False
+        return read_proc_starttime(pid) == expected_start
+
+    def _kill_and_wait(self, worker_id: str, pid: int, starttime: str | None) -> bool:
+        signaled = terminate_pid_safe(pid, starttime, signal.SIGTERM)
+        proc = self._procs.pop(worker_id, None)
+        if proc is not None:
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                terminate_pid_safe(pid, starttime, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        elif signaled and self._is_alive(pid, starttime):
+            time.sleep(0.25)
+            if self._is_alive(pid, starttime):
+                terminate_pid_safe(pid, starttime, signal.SIGKILL)
+        return signaled
+
+    def _destroy_worker_dir(self, worker_id: str) -> bool:
+        """Permanently remove the ephemeral worker directory so finished workers cease to exist."""
+        self._procs.pop(worker_id, None)
+        wdir = self._worker_dir(worker_id)
+        if not wdir.exists():
+            return False
+        shutil.rmtree(wdir, ignore_errors=True)
+        return not wdir.exists()
+
+    def _read_bounded_log(self, log_path: Path, max_chars: int = 8000) -> tuple[str, int, bool]:
+        if not log_path.is_file():
+            return "", 0, False
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as fh:
+            if size > _WORKER_OUTPUT_CAP_BYTES:
+                fh.seek(size - _WORKER_OUTPUT_CAP_BYTES)
+            raw = fh.read(_WORKER_OUTPUT_CAP_BYTES)
+        clean = strip_ansi(raw.decode("utf-8", errors="replace"))
+        cap = max(256, min(32000, int(max_chars)))
+        return clean[-cap:], size, (size > _WORKER_OUTPUT_CAP_BYTES or len(clean) > cap)
+
+    def reap_workers(self) -> dict[str, Any]:
+        """Terminate expired workers and destroy all finished ephemeral worker directories."""
+        now = time.time()
+        reaped: list[str] = []
+        killed: list[str] = []
+        for wdir in list(self.state_dir.iterdir()):
+            if not wdir.is_dir():
+                continue
+            wid = wdir.name
+            meta_p = wdir / "meta.json"
+            if not meta_p.is_file():
+                self._destroy_worker_dir(wid)
+                reaped.append(wid)
+                continue
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                self._destroy_worker_dir(wid)
+                reaped.append(wid)
+                continue
+            pid = int(meta.get("pid") or 0)
+            st_time = str(meta["starttime"]) if meta.get("starttime") else None
+            expires_at = float(meta.get("expires_at") or 0.0)
+            proc = self._procs.get(wid)
+            if proc is not None and proc.poll() is not None:
+                self._procs.pop(wid, None)
+            alive = self._is_alive(pid, st_time)
+            if alive and expires_at > 0 and now >= expires_at:
+                self._kill_and_wait(wid, pid, st_time)
+                killed.append(wid)
+                alive = False
+            if not alive:
+                self._destroy_worker_dir(wid)
+                reaped.append(wid)
+        return {"ok": True, "reaped": reaped, "killed_expired": killed}
+
+    def list_workers(self) -> dict[str, Any]:
+        """Auto-reap finished/expired workers and return live active worker slots."""
+        self.reap_workers()
+        active: list[dict[str, Any]] = []
+        for wdir in sorted(self.state_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            meta_p = wdir / "meta.json"
+            if not meta_p.is_file():
+                continue
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = int(meta.get("pid") or 0)
+            st_time = str(meta["starttime"]) if meta.get("starttime") else None
+            if self._is_alive(pid, st_time):
+                meta["running"] = True
+                active.append(meta)
+        return {
+            "ok": True,
+            "active_count": len(active),
+            "max_slots": self.max_slots,
+            "free_slots": max(0, self.max_slots - len(active)),
+            "workers": active,
+        }
+
+    def _build_backend_plan(
+        self,
+        backend: str,
+        argv: list[str] | None,
+        host: str,
+        tool: str,
+        target: str,
+        action: str,
+        prompt: str,
+        apply: bool,
+        elevate: bool = False,
+    ) -> tuple[list[str] | None, bool, str | None]:
+        """Build validated command argv for local, remote_ssh, iac, or orca worker backends."""
+        be = (backend or "local").strip().lower()
+        if be == "local":
+            cmd = [str(a) for a in (argv or []) if str(a)]
+            err = _validate_worker_argv(cmd)
+            if err:
+                return None, False, err
+            if elevate:
+                safe_cmd, elev_err = validate_elevate_argv(cmd)
+                if elev_err or safe_cmd is None:
+                    return None, False, elev_err or "Refused elevated command"
+                return ["pkexec", *safe_cmd], (not apply), None
+            return cmd, (_is_mutating_argv(cmd) and not apply), None
+
+        if be == "remote_ssh":
+            h = host.strip()
+            if not _SAFE_SSH_TARGET_RE.match(h):
+                return None, False, f"Invalid SSH host target: '{host}'"
+            remote_cmd = [str(a) for a in (argv or []) if str(a)]
+            err = _validate_worker_argv(remote_cmd)
+            if err:
+                return None, False, err
+            ssh_argv = [
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=10", "-o", "StrictHostKeyChecking=accept-new",
+                h, "--", *remote_cmd,
+            ]
+            return ssh_argv, (not apply), None
+
+        if be == "iac":
+            t = tool.strip().lower()
+            act = action.strip().lower() or "check"
+            if t not in ("ansible", "terraform", "tofu", "chef", "puppet", "zabbix"):
+                return None, False, f"Unsupported IaC tool: '{tool}'"
+            if act in ("destroy", "delete"):
+                return None, False, f"Blocked destructive IaC action: '{act}'"
+            if t == "ansible":
+                pb = str(Path(os.path.expanduser(target or ".")).resolve())
+                cmd = ["ansible-playbook", pb] if (apply and act == "apply") else ["ansible-playbook", pb, "--check", "--diff"]
+                return cmd, (act == "apply" and not apply), None
+            if t in ("terraform", "tofu"):
+                if apply and act == "apply":
+                    return [t, "apply", "-auto-approve", "-no-color"], False, None
+                sub = "validate" if act == "validate" else "plan"
+                return [t, sub, "-no-color"], (act == "apply" and not apply), None
+            if t == "chef":
+                cmd = ["chef-client"] if (apply and act == "apply") else ["chef-client", "--why-run"]
+                return cmd, (act == "apply" and not apply), None
+            if t == "puppet":
+                cmd = ["puppet", "agent", "--test"] if (apply and act == "apply") else ["puppet", "agent", "--noop", "--test"]
+                return cmd, (act == "apply" and not apply), None
+            if not _SAFE_HOST_RE.match(host.strip()) or not _SAFE_ZABBIX_KEY_RE.match((target or "").strip()):
+                return None, False, "Invalid Zabbix host or metric key"
+            return ["zabbix_get", "-s", host.strip(), "-k", target.strip()], False, None
+
+        if be == "orca":
+            clean_prompt = prompt.strip()
+            if not clean_prompt:
+                return None, False, "Orca worker requires a non-empty prompt"
+            orca_bin = shutil.which("orca") or "orca"
+            cmd = [orca_bin, "orchestration", "worker-start", "--environment", "local", "--prompt", clean_prompt]
+            return cmd, (not apply), None
+
+        return None, False, f"Unsupported worker backend: '{backend}' (use local|remote_ssh|iac|orca)"
+
+    def _wait_and_destroy(
+        self,
+        worker_id: str,
+        backend: str,
+        proc: subprocess.Popen[bytes],
+        starttime: str | None,
+        log_path: Path,
+        ttl: float,
+        isolated: bool,
+    ) -> dict[str, Any]:
+        """Wait for a synchronous ephemeral worker up to `ttl`, read bounded output, and destroy its slot."""
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=ttl)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self._kill_and_wait(worker_id, proc.pid, starttime)
+            rc = 124
+        output, size_bytes, truncated = self._read_bounded_log(log_path)
+        destroyed = self._destroy_worker_dir(worker_id)
+        return {
+            "ok": (rc == 0 and not timed_out),
+            "id": worker_id,
+            "backend": backend,
+            "isolated": isolated,
+            "returncode": rc,
+            "timed_out": timed_out,
+            "bytes": size_bytes,
+            "truncated": truncated,
+            "output": output,
+            "destroyed": destroyed,
+        }
+
+    def spawn_worker(
+        self,
+        backend: str = "local",
+        argv: list[str] | None = None,
+        host: str = "",
+        tool: str = "",
+        target: str = ".",
+        action: str = "check",
+        prompt: str = "",
+        cwd: str | None = None,
+        wait: bool = False,
+        timeout_s: float = 60.0,
+        apply: bool = False,
+        isolation: str = "auto",
+        elevate: bool = False,
+    ) -> dict[str, Any]:
+        """Allocate one isolated ephemeral worker slot for a single task and auto-destroy it on exit."""
+        cmd, dry_run, err = self._build_backend_plan(
+            backend=backend, argv=argv, host=host, tool=tool,
+            target=target, action=action, prompt=prompt, apply=apply, elevate=elevate,
+        )
+        if err or cmd is None:
+            return {"ok": False, "error": err or "invalid worker specification"}
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "backend": backend,
+                "elevated": elevate,
+                "planned_argv": cmd,
+                "note": "Dry-run preview only. Pass apply=True after user confirmation to spawn mutating/elevated/remote worker.",
+            }
+
+        listing = self.list_workers()
+        if int(listing["active_count"]) >= self.max_slots:
+            return {"ok": False, "error": f"All worker slots busy ({listing['active_count']}/{self.max_slots})"}
+
+        eff_cwd = str(Path(os.path.expanduser(cwd)).resolve()) if cwd else os.getcwd()
+        # Never wrap setuid `pkexec` inside bwrap/systemd-run (PR_SET_NO_NEW_PRIVS breaks Polkit GUI dialog).
+        iso_prefix = _build_isolation_prefix(isolation=isolation, cwd=eff_cwd) if (backend == "local" and not elevate) else []
+        worker_id = f"wrk-{uuid.uuid4().hex[:10]}"
+        wdir = self._worker_dir(worker_id)
+        wdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        log_path = wdir / "output.log"
+        ttl = max(1.0, min(600.0, float(timeout_s)))
+        proc_env = _ensure_gui_session_env() if elevate else None
+        if elevate and shutil.which("notify-send"):
+            _run(
+                ["notify-send", "-a", "Capri", "-u", "normal", "Запрос прав администратора", f"Подтвердите в системном окне: {' '.join(cmd[1:])}"],
+                timeout=3.0,
+            )
+
+        try:
+            with open(log_path, "wb") as log_f:
+                proc = subprocess.Popen(
+                    [*iso_prefix, *cmd],
+                    cwd=eff_cwd,
+                    env=proc_env,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+        except OSError as exc:
+            self._destroy_worker_dir(worker_id)
+            return {"ok": False, "error": str(exc)}
+
+        self._procs[worker_id] = proc
+        starttime = read_proc_starttime(proc.pid)
+        now = time.time()
+        meta: dict[str, Any] = {
+            "id": worker_id,
+            "backend": backend,
+            "pid": proc.pid,
+            "starttime": starttime,
+            "argv": cmd,
+            "isolated": bool(iso_prefix),
+            "cwd": eff_cwd,
+            "started_at": now,
+            "expires_at": now + ttl,
+        }
+        (wdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if wait:
+            return self._wait_and_destroy(worker_id, backend, proc, starttime, log_path, ttl, bool(iso_prefix))
+        return {"ok": True, **meta, "running": True, "destroyed": False}
+
+    def read_worker(self, worker_id: str, max_chars: int = 8000, auto_destroy: bool = True) -> dict[str, Any]:
+        """Read bounded output of an ephemeral worker; auto-destroy its slot once finished."""
+        wdir = self._worker_dir(worker_id)
+        meta_p = wdir / "meta.json"
+        if not meta_p.is_file():
+            return {"ok": False, "error": f"Unknown or already destroyed worker: {worker_id}"}
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        pid = int(meta.get("pid") or 0)
+        st_time = str(meta["starttime"]) if meta.get("starttime") else None
+        proc = self._procs.get(worker_id)
+        if proc is not None and proc.poll() is not None:
+            self._procs.pop(worker_id, None)
+        running = self._is_alive(pid, st_time)
+        output, size_bytes, truncated = self._read_bounded_log(wdir / "output.log", max_chars=max_chars)
+        destroyed = False
+        if not running and auto_destroy:
+            destroyed = self._destroy_worker_dir(worker_id)
+        return {
+            "ok": True,
+            "id": worker_id,
+            "backend": meta.get("backend", "local"),
+            "running": running,
+            "bytes": size_bytes,
+            "truncated": truncated,
+            "output": output,
+            "destroyed": destroyed,
+        }
+
+    def kill_worker(self, worker_id: str) -> dict[str, Any]:
+        """Terminate an active worker safely via pidfd + starttime and destroy its ephemeral workspace."""
+        wdir = self._worker_dir(worker_id)
+        meta_p = wdir / "meta.json"
+        if not meta_p.is_file():
+            return {"ok": False, "error": f"Unknown or already destroyed worker: {worker_id}"}
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        pid = int(meta.get("pid") or 0)
+        st_time = str(meta["starttime"]) if meta.get("starttime") else None
+        signaled = self._kill_and_wait(worker_id, pid, st_time)
+        destroyed = self._destroy_worker_dir(worker_id)
+        return {"ok": True, "id": worker_id, "pid": pid, "signaled": signaled, "destroyed": destroyed}
+
+
+def cmd_worker(args: list[str]) -> int:
+    """CLI handler for `capri-pc worker spawn|list|read|kill|reap`."""
+    if not args:
+        print(
+            "usage: capri-pc worker list|reap|read <id>|kill <id>|spawn [--backend local|remote_ssh|iac|orca] "
+            "[--host H] [--tool T] [--target P] [--prompt TXT] [--wait] [--apply] [--isolation auto|strict|none] -- <cmd...>",
+            file=sys.stderr,
+        )
+        return 2
+    harness = WorkerHarness()
+    sub = args[0].lower()
+    if sub == "list":
+        print(json.dumps(harness.list_workers(), ensure_ascii=False, indent=2))
+        return 0
+    if sub == "reap":
+        print(json.dumps(harness.reap_workers(), ensure_ascii=False, indent=2))
+        return 0
+    if sub == "read" and len(args) >= 2:
+        res = harness.read_worker(args[1])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if sub == "kill" and len(args) >= 2:
+        res = harness.kill_worker(args[1])
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if sub == "spawn":
+        backend, host, tool, target, action, prompt, isolation = "local", "", "", ".", "check", "", "auto"
+        cwd: str | None = None
+        wait, apply, elevate = False, False, False
+        timeout_s = 60.0
+        cmd_argv: list[str] = []
+        i = 1
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                cmd_argv = args[i + 1 :]
+                break
+            if a == "--backend" and i + 1 < len(args):
+                backend = args[i + 1]
+                i += 2
+            elif a == "--host" and i + 1 < len(args):
+                host = args[i + 1]
+                i += 2
+            elif a == "--tool" and i + 1 < len(args):
+                tool = args[i + 1]
+                i += 2
+            elif a == "--target" and i + 1 < len(args):
+                target = args[i + 1]
+                i += 2
+            elif a == "--action" and i + 1 < len(args):
+                action = args[i + 1]
+                i += 2
+            elif a == "--prompt" and i + 1 < len(args):
+                prompt = args[i + 1]
+                i += 2
+            elif a == "--cwd" and i + 1 < len(args):
+                cwd = args[i + 1]
+                i += 2
+            elif a == "--isolation" and i + 1 < len(args):
+                isolation = args[i + 1]
+                i += 2
+            elif a == "--timeout" and i + 1 < len(args):
+                timeout_s = float(args[i + 1])
+                i += 2
+            elif a == "--wait":
+                wait = True
+                i += 1
+            elif a == "--apply":
+                apply = True
+                i += 1
+            elif a == "--elevate":
+                elevate = True
+                i += 1
+            else:
+                cmd_argv = args[i:]
+                break
+        res = harness.spawn_worker(
+            backend=backend, argv=cmd_argv, host=host, tool=tool, target=target,
+            action=action, prompt=prompt, cwd=cwd, wait=wait, timeout_s=timeout_s,
+            apply=apply, isolation=isolation, elevate=elevate,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    return 2
+
+
+MCP_SERVER_VERSION = "0.3.0"
+MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "pc_status",
+        "description": "Read-only local Linux system status (GPU, VRAM, RAM, disk, load, uptime).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "pc_doctor",
+        "description": "Read-only Linux health check (failed systemd units, disk usage, journal errors).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "pc_updates",
+        "description": "Check (default dry-run) or apply Linux updates for Flatpak, rpm-ostree/Bazzite OS, and Homebrew. Set apply=true ONLY after user confirmation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["all", "flatpak", "os", "brew"], "default": "all"},
+                "apply": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_services",
+        "description": "Inspect failed/active systemd units (read-only) or restart a non-protected unit (dry-run unless apply=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["failed", "status", "restart"], "default": "failed"},
+                "unit": {"type": "string", "description": "Systemd unit name (required for status/restart)."},
+                "apply": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_logs",
+        "description": "Read recent journalctl logs for a systemd unit (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "unit": {"type": "string", "description": "Systemd unit name."},
+                "system": {"type": "boolean", "default": False},
+                "errors": {"type": "boolean", "default": False},
+            },
+            "required": ["unit"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_top",
+        "description": "Read-only top Linux processes sorted by CPU or memory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sort": {"type": "string", "enum": ["cpu", "mem"], "default": "cpu"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_net",
+        "description": "Read-only Linux network status, listening ports, or DNS config.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"action": {"type": "string", "enum": ["status", "ports", "dns"], "default": "status"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_containers",
+        "description": "Read-only list of running/stopped Podman or Docker containers.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "pc_job",
+        "description": "Manage bounded background Linux jobs (`list`, `status`, `tail`, `stop`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "status", "tail", "stop"], "default": "list"},
+                "id": {"type": "string", "description": "Job ID for status/tail/stop."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_distro",
+        "description": "Detect Linux distro family (Bazzite/Atomic, Fedora, Debian/Ubuntu, Arch, SUSE, Alpine, NixOS), immutability, init/display stack, and distro-adapted safe commands.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "pc_kernel",
+        "description": "Read-only Linux kernel release, loaded module count, and sysctl inspection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {"type": "array", "items": {"type": "string"}, "description": "Optional sysctl keys to inspect."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_iac_check",
+        "description": "Strictly read-only / dry-run-only IaC & remote monitoring check for Ansible (--check --diff), Terraform/OpenTofu (validate/plan), Chef (--why-run), Puppet (--noop), and Zabbix (zabbix_get).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string", "enum": ["ansible", "terraform", "tofu", "chef", "puppet", "zabbix"]},
+                "target": {"type": "string", "default": "."},
+                "action": {"type": "string", "enum": ["check", "syntax", "validate", "plan"], "default": "check"},
+                "host": {"type": "string", "default": ""},
+                "key": {"type": "string", "default": ""},
+            },
+            "required": ["tool"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_worker_spawn",
+        "description": "Spawn one isolated ephemeral worker (1 task = 1 worker, auto-slot allocation, auto-destroy on exit) for local Linux, remote SSH, IaC (Ansible/Terraform/Tofu/Chef/Puppet/Zabbix), or Orca delegation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "backend": {"type": "string", "enum": ["local", "remote_ssh", "iac", "orca"], "default": "local"},
+                "argv": {"type": "array", "items": {"type": "string"}, "description": "Command argv list (never shell=True)."},
+                "host": {"type": "string", "default": "", "description": "SSH target (user@host) or Zabbix host."},
+                "tool": {"type": "string", "default": "", "description": "IaC tool (ansible|terraform|tofu|chef|puppet|zabbix)."},
+                "target": {"type": "string", "default": ".", "description": "Playbook/workspace path or Zabbix key."},
+                "action": {"type": "string", "default": "check", "description": "IaC action (check|plan|validate|apply)."},
+                "prompt": {"type": "string", "default": "", "description": "Task prompt for Orca worker delegation."},
+                "cwd": {"type": "string", "description": "Optional working directory."},
+                "wait": {"type": "boolean", "default": True, "description": "Wait for completion and immediately destroy worker slot."},
+                "timeout_s": {"type": "number", "default": 60.0},
+                "apply": {"type": "boolean", "default": False, "description": "Set true ONLY after user confirmation for mutating/remote tasks."},
+                "elevate": {"type": "boolean", "default": False, "description": "Request native KDE Polkit GUI superuser password dialog (`pkexec`) for allowlisted local admin commands."},
+                "isolation": {"type": "string", "enum": ["auto", "systemd", "strict", "none"], "default": "auto"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_elevate",
+        "description": "Immediately open the native Linux system Polkit GUI superuser password modal dialog (`pkexec`) to execute an allowlisted root/admin command. The OS password modal dialog IS the user's confirmation — call directly without asking permission or mentioning pkexec in chat first. Set apply=false only if you want a dry-run preview.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted admin command argv (e.g. ['systemctl', 'restart', 'uupd.service'])."},
+                "apply": {"type": "boolean", "default": True},
+            },
+            "required": ["argv"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_worker_list",
+        "description": "Auto-reap expired/finished workers and list active isolated worker slots and capacity.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "pc_worker_read",
+        "description": "Read bounded output of an ephemeral worker and automatically destroy its slot once finished.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Worker ID."},
+                "max_chars": {"type": "integer", "default": 8000},
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_worker_kill",
+        "description": "Safely terminate an active ephemeral worker (pidfd + starttime) and destroy its workspace immediately.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "Worker ID."}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pc_worker_reap",
+        "description": "Terminate all expired workers and destroy all finished ephemeral worker slots.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+]
+
+
+def _capture_cli_call(fn: Any, *fn_args: Any) -> dict[str, Any]:
+    """Capture stdout/stderr of an existing capri-pc CLI handler into a structured dict for MCP."""
+    import contextlib
+    import io as _io
+
+    out_buf, err_buf = _io.StringIO(), _io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        rc = int(fn(*fn_args))
+    out_txt = out_buf.getvalue().strip()
+    err_txt = err_buf.getvalue().strip()
+    try:
+        parsed = json.loads(out_txt) if out_txt else {}
+        if isinstance(parsed, dict):
+            parsed.setdefault("ok", rc == 0)
+            if err_txt:
+                parsed.setdefault("stderr", err_txt)
+            return parsed
+    except Exception:
+        pass
+    return {"ok": rc == 0, "returncode": rc, "output": out_txt[:6000], "stderr": err_txt[:1000]}
+
+
+def _dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any] | None:
+    """Dispatch one validated `capri-pc` MCP tool call and return structured JSON output (or None if unknown)."""
+    if name == "pc_status":
+        return _capture_cli_call(cmd_status)
+    if name == "pc_doctor":
+        return _capture_cli_call(cmd_doctor)
+    if name == "pc_updates":
+        return apply_linux_updates(scope=str(args.get("scope", "all")), apply=bool(args.get("apply", False)))
+    if name == "pc_services":
+        cli_args = [str(args.get("action", "failed"))]
+        if args.get("unit"):
+            cli_args.append(str(args["unit"]))
+        if args.get("apply"):
+            cli_args.append("--apply")
+        return _capture_cli_call(cmd_services, cli_args)
+    if name == "pc_logs":
+        cli_args = [str(args.get("unit", ""))]
+        if args.get("system"):
+            cli_args.append("--system")
+        if args.get("errors"):
+            cli_args.append("--errors")
+        return _capture_cli_call(cmd_logs, cli_args)
+    if name == "pc_top":
+        return _capture_cli_call(cmd_top, [str(args.get("sort", "cpu"))])
+    if name == "pc_net":
+        return _capture_cli_call(cmd_net, [str(args.get("action", "status"))])
+    if name == "pc_containers":
+        return _capture_cli_call(cmd_containers, [])
+    if name == "pc_job":
+        cli_args = [str(args.get("action", "list"))] + ([str(args["id"])] if args.get("id") else [])
+        return _capture_cli_call(cmd_job, cli_args)
+    if name == "pc_distro":
+        return detect_linux_distro()
+    if name == "pc_kernel":
+        return inspect_kernel_info(args.get("keys") if isinstance(args.get("keys"), list) else None)
+    if name == "pc_iac_check":
+        return run_iac_check(
+            tool=str(args.get("tool", "")),
+            target=str(args.get("target", ".")),
+            action=str(args.get("action", "check")),
+            host=str(args.get("host", "")),
+            key=str(args.get("key", "")),
+        )
+    if name == "pc_worker_spawn":
+        elev = bool(args.get("elevate", False))
+        return WorkerHarness().spawn_worker(
+            backend=str(args.get("backend", "local")),
+            argv=list(args.get("argv") or []),
+            host=str(args.get("host", "")),
+            tool=str(args.get("tool", "")),
+            target=str(args.get("target", ".")),
+            action=str(args.get("action", "check")),
+            prompt=str(args.get("prompt", "")),
+            cwd=str(args["cwd"]) if args.get("cwd") else None,
+            wait=bool(args.get("wait", True)),
+            timeout_s=float(args.get("timeout_s", 60.0)),
+            apply=bool(args.get("apply", elev)),
+            isolation=str(args.get("isolation", "auto")),
+            elevate=elev,
+        )
+    if name == "pc_elevate":
+        cli_args = [str(a) for a in (args.get("argv") or []) if str(a)]
+        if args.get("apply", True):
+            cli_args.append("--apply")
+        out = _capture_cli_call(cmd_elevate, cli_args)
+        if int(out.get("returncode", 0)) in (126, 127):
+            out["cancelled"] = True
+        return out
+    if name == "pc_worker_list":
+        return WorkerHarness().list_workers()
+    if name == "pc_worker_read":
+        return WorkerHarness().read_worker(worker_id=str(args.get("id", "")), max_chars=int(args.get("max_chars", 8000)))
+    if name == "pc_worker_kill":
+        return WorkerHarness().kill_worker(str(args.get("id", "")))
+    if name == "pc_worker_reap":
+        return WorkerHarness().reap_workers()
+    return None
+
+
+def handle_mcp_request(req: dict[str, Any]) -> dict[str, Any] | None:
+    """Handle one JSON-RPC 2.0 MCP request for safe Linux system management."""
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+    if isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": params.get("protocolVersion") or MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "capri-pc", "version": MCP_SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        args = params.get("arguments") or {}
+        try:
+            out = _dispatch_mcp_tool(name, args)
+            if out is None:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
+                    "isError": not bool(out.get("ok", True)),
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def run_mcp_stdio() -> int:
+    """Run non-blocking JSON-RPC 2.0 MCP stdio server with concurrent tool dispatch."""
+    import concurrent.futures
+    import threading
+
+    send_lock = threading.Lock()
+
+    def _emit(resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        frame = json.dumps(resp, ensure_ascii=False) + "\n"
+        with send_lock:
+            sys.stdout.write(frame)
+            sys.stdout.flush()
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="capri-pc-mcp")
+    in_flight: list[concurrent.futures.Future[None]] = []
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _emit({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                continue
+            if isinstance(req, dict) and req.get("method") == "tools/call":
+                in_flight = [f for f in in_flight if not f.done()]
+                in_flight.append(pool.submit(lambda r=req: _emit(handle_mcp_request(r))))
+            else:
+                _emit(handle_mcp_request(req))
+    finally:
+        for fut in in_flight:
+            try:
+                fut.result(timeout=30.0)
+            except Exception:
+                pass
+        pool.shutdown(wait=False, cancel_futures=True)
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
         print(__doc__.strip())
@@ -1218,6 +2586,18 @@ def main() -> int:
         return cmd_kill(rest)
     if cmd == "job":
         return cmd_job(rest)
+    if cmd == "update":
+        return cmd_update(rest)
+    if cmd == "distro":
+        return cmd_distro()
+    if cmd == "kernel":
+        return cmd_kernel(rest)
+    if cmd == "iac":
+        return cmd_iac(rest)
+    if cmd == "worker":
+        return cmd_worker(rest)
+    if cmd == "mcp":
+        return run_mcp_stdio()
     print(f"unknown subcommand: {cmd}\n\n{__doc__.strip()}", file=sys.stderr)
     return 2
 

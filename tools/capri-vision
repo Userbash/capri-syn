@@ -304,7 +304,7 @@ def run_local_ocr_image(
     cache_key: str = "active",
     max_dim: int = 1024,
     ttl_s: float = _OCR_DEFAULT_TTL_S,
-    dirty_crop_max_ratio: float = 0.40,
+    dirty_crop_max_ratio: float = 0.15,
 ) -> dict[str, Any]:
     """Zero-BMP in-memory RapidOCR with mode-isolated TTL cache, 8x8 tile diffing, and Dirty-Crop OCR."""
     global _OCR_SLOTS
@@ -362,8 +362,8 @@ def run_local_ocr_image(
         new_lines = clean_ocr_lines(list(getattr(res, "txts", None) or []))
         old_lines = list(prev_slot["lines"])
         seen_set = set(new_lines)
-        # Keep prior context lines not duplicated by the dirty region, followed by fresh dirty-region lines.
-        merged_lines = clean_ocr_lines([ln for ln in old_lines if ln not in seen_set] + new_lines)
+        # Put fresh dirty-region lines FIRST so newly changed text is never pushed out by old lines.
+        merged_lines = clean_ocr_lines(new_lines + [ln for ln in old_lines if ln not in seen_set])
     else:
         work = rgb.copy()
         if work.width > max_dim or work.height > max_dim:
@@ -439,6 +439,34 @@ def extract_screen_entities(
         if len(elements) >= max_elements:
             break
     return {"links": links, "elements": elements}
+
+
+_MIXED_SCRIPT_WORD_RE = re.compile(r"(?=.*[A-Za-z])(?=.*[А-Яа-яЁё])[A-Za-zА-Яа-яЁё]{3,}")
+_REAL_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
+
+
+def is_ocr_low_quality(
+    text: str,
+    ok: bool = True,
+    min_chars: int = 24,
+    min_words: int = 4,
+) -> bool:
+    """Detect failed, sparse, or garbled OCR output that should auto-escalate to Vision VLM."""
+    if not ok:
+        return True
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) < min_chars:
+        return True
+    words = _REAL_WORD_RE.findall(cleaned)
+    if len(words) < min_words:
+        return True
+    alnum_space = sum(1 for ch in cleaned if ch.isalnum() or ch.isspace() or ch in ".,!?:;-()/")
+    if alnum_space / max(1, len(cleaned)) < 0.72:
+        return True
+    mixed = sum(1 for w in words if _MIXED_SCRIPT_WORD_RE.match(w))
+    if mixed >= 2 and (mixed / len(words)) >= 0.30:
+        return True
+    return False
 
 
 def clean_ocr_lines(lines: list[str], max_chars: int = 4000) -> list[str]:
@@ -867,6 +895,7 @@ def read_screen_fast(
     combined = ocr_text if ocr_text else atspi_text
     ocr_ok = bool(ocr_res.get("ok"))
     entities = extract_screen_entities(combined, ui_elements=atspi.get("elements"))
+    low_q = is_ocr_low_quality(combined, ok=bool(combined or ocr_ok))
     out = {
         "ok": bool(combined or ocr_ok),
         "tier": "ocr" if ocr_text else "atspi",
@@ -877,6 +906,7 @@ def read_screen_fast(
         "active_window": atspi.get("active_window", ""),
         "links": entities["links"],
         "elements": entities["elements"],
+        "ocr_low_quality": low_q,
         "ocr_cached": bool(ocr_res.get("ocr_cached", False)),
         "ocr_mode": str(ocr_res.get("ocr_mode", "full")),
         "ocr_ms": int(ocr_res.get("elapsed_ms", 0)),
@@ -920,13 +950,16 @@ def smart_see(
         return_frame=True,
     )
     frame = fast.pop("_frame", None)
-    if len(str(fast.get("text") or "").strip()) >= 20 or not cfg.configured:
+    fast_text = str(fast.get("text") or "").strip()
+    needs_escalation = is_ocr_low_quality(fast_text, ok=bool(fast.get("ok")))
+    if (not needs_escalation) or not cfg.configured:
         return fast
 
-    # Escalate to Tier 2 reusing the already-captured frame (zero duplicate screenshot).
+    # Escalate to Tier 2 Vision reusing the already-captured frame (zero duplicate screenshot).
     raw = frame if frame is not None else run_cap(eff_mode)
     res = dict(run_vis(cfg, [raw], prompt=prompt, detail=detail))
     res["tier"] = "vision"
+    res["escalated_from_ocr"] = True
     return res
 
 

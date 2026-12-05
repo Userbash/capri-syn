@@ -93,15 +93,28 @@ AUTO_VISION_ENABLED = os.environ.get("CAPRI_BASALT_AUTO_VISION", "1").strip().lo
 AUTO_VISION_BIN = os.path.expanduser(os.environ.get("CAPRI_VISION_BIN", "capri-vision"))
 AUTO_VISION_TIMEOUT_S = max(1.0, min(15.0, float(os.environ.get("CAPRI_BASALT_AUTO_VISION_TIMEOUT", "8.0"))))
 AUTO_VISION_MAX_CHARS = max(200, min(4000, int(os.environ.get("CAPRI_BASALT_AUTO_VISION_MAX_CHARS", "1400"))))
-_AUTO_VISION_TAG = "[Авто-зрение экрана (RapidOCR):"
+_AUTO_VISION_TAG = "[Авто-зрение экрана"
 _AUTO_VISION_CACHE_LOCK = threading.Lock()
 _AUTO_VISION_CACHE_TS: float = 0.0
 _AUTO_VISION_CACHE_TEXT: str = ""
+_AUTO_VISION_CACHE_KIND: str = "RapidOCR"
+_AUTO_VISION_VLM_TIMEOUT_S = max(5.0, min(45.0, float(os.environ.get("CAPRI_BASALT_AUTO_VISION_VLM_TIMEOUT", "18.0"))))
+_VISUAL_DETAIL_RE = re.compile(
+    r"(картинк\w*|изображ\w*|фото\w*|видео\w*|ролик\w*|тикток\w*|tiktok|ютуб\w*|youtube|цвет\w*|график\w*|игр\w*|"
+    r"анимац\w*|дизайн\w*|иконк\w*|выгляд\w*|нарисован\w*|рисун\w*|человек\w*|лиц[оа]|одежд\w*|кто\s+(?:там|это)|"
+    r"что\s+внутри|что\s+(?:это\s+)?за\s+элемент|вот\s+это\s+что|дальше|обнов\w*|следующ\w*|"
+    r"image|picture|photo|video|chart|color|person|who\s+is|look\s+like)",
+    re.IGNORECASE,
+)
+_MIXED_SCRIPT_RE = re.compile(r"(?=.*[A-Za-z])(?=.*[А-Яа-яЁё])[A-Za-zА-Яа-яЁё]{3,}")
+_REAL_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
 _SCREEN_QUERY_RE = re.compile(
-    r"(экран\w*|диспле\w*|монитор\w*|рабоч\w*\s+стол\w*|посмотр\w*|глян\w*|взглян\w*|видиш\w*|озвуч\w*|"
-    r"читай\w*|прочитай\w*|что\s+(?:тут|там|открыто|происходит|это|за\s+элемент)|скрин\w*|сним\w*|"
-    r"вижн|vision|ссылк\w*|кнопк\w*|окн[оаеу]|браузер\w*|сайт\w*|элемент\w*|покаж\w*|открой\s+глаза|"
-    r"screen|display|monitor|screenshot|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at|read\s+screen)",
+    r"(экран\w*|диспле\w*|монитор\w*|рабоч\w*\s+стол\w*|посмотр\w*|смотр\w*|глян\w*|взглян\w*|видиш\w*|озвуч\w*|"
+    r"читай\w*|прочитай\w*|что\s+(?:тут|там|открыто|происходит|это|за\s+элемент|внутри|я\s+сейчас)|"
+    r"вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это|на\s+экране)|обнов\w*|дальше|следующ\w*|переключ\w*|сменил\w*|"
+    r"скрин\w*|сним\w*|кадр\w*|вижн|vision|ссылк\w*|кнопк\w*|окн[оаеу]|браузер\w*|сайт\w*|элемент\w*|покаж\w*|"
+    r"открой\s+глаза|ролик\w*|видео\w*|тикток\w*|tiktok|ютуб\w*|youtube|"
+    r"screen|display|monitor|screenshot|refresh|next\s+video|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at|read\s+screen)",
     re.IGNORECASE,
 )
 _SENSITIVE_WIN_RE = re.compile(
@@ -563,24 +576,42 @@ def _is_sensitive_screen(text: str, active_win: str = "", active_app: str = "") 
     return bool(_SENSITIVE_TEXT_RE.search(text[:2000]))
 
 
-def _capture_auto_vision_text(ttl_s: float = 8.0) -> str:
-    """Run local 0-VRAM `capri-vision fast full` with short RAM TTL, structured links/elements, and privacy guard."""
-    global _AUTO_VISION_CACHE_TS, _AUTO_VISION_CACHE_TEXT
-    now = time.monotonic()
-    with _AUTO_VISION_CACHE_LOCK:
-        if _AUTO_VISION_CACHE_TEXT and (now - _AUTO_VISION_CACHE_TS) < ttl_s:
-            return _AUTO_VISION_CACHE_TEXT
+def _is_garbled_ocr(text: str, low_quality_flag: bool = False) -> bool:
+    """Return True when RapidOCR text is empty, too sparse, or garbled and should escalate to Vision VLM."""
+    if low_quality_flag:
+        return True
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) < 24:
+        return True
+    words = _REAL_WORD_RE.findall(cleaned)
+    if len(words) < 4:
+        return True
+    mixed = sum(1 for w in words if _MIXED_SCRIPT_RE.match(w))
+    return mixed >= 2 and (mixed / len(words)) >= 0.30
+
+
+def _resolve_vision_bin() -> str:
     cmd_bin = AUTO_VISION_BIN
     if not os.path.isabs(cmd_bin):
         resolved = os.path.expanduser(os.path.join("~", ".local", "bin", cmd_bin))
         if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
-            cmd_bin = resolved
+            return resolved
+    return cmd_bin
+
+
+def _run_vision_vlm_fallback(cmd_bin: str, user_prompt: str = "") -> str:
+    """Escalate automatically from RapidOCR to full Vision VLM (`capri-vision see full`) without confirmation."""
+    prompt = (
+        f"Кратко опиши на русском, что сейчас на экране, и ответь на вопрос пользователя: {user_prompt[:240]}"
+        if user_prompt.strip()
+        else "Кратко опиши на русском, что сейчас видно на экране: окно, контент, ссылки, важные элементы."
+    )
     try:
         res = subprocess.run(
-            [cmd_bin, "fast", "full"],
+            [cmd_bin, "see", "full", "--prompt", prompt],
             capture_output=True,
             text=True,
-            timeout=AUTO_VISION_TIMEOUT_S,
+            timeout=_AUTO_VISION_VLM_TIMEOUT_S,
             check=False,
         )
     except Exception:
@@ -591,18 +622,78 @@ def _capture_auto_vision_text(ttl_s: float = 8.0) -> str:
         data = json.loads(res.stdout)
     except Exception:
         return ""
-    text = str(data.get("text") or "").strip()
-    active_win = str(data.get("active_window") or "").strip()
-    active_app = str(data.get("active_app") or "").strip()
-    links = [str(u) for u in (data.get("links") or [])[:8] if str(u).strip()]
+    if not data.get("ok"):
+        return ""
+    vlm_text = " ".join(str(data.get("text") or "").split())[:AUTO_VISION_MAX_CHARS]
+    if not vlm_text or _is_sensitive_screen(vlm_text):
+        return ""
+    return vlm_text
+
+
+def _capture_auto_vision_text(ttl_s: float = 0.0, user_prompt: str = "", force_vlm: bool = False) -> tuple[str, str]:
+    """Capture a FRESH live screen frame (default ttl_s=0.0, no stale flashback); auto-escalate to Vision VLM when needed."""
+    global _AUTO_VISION_CACHE_TS, _AUTO_VISION_CACHE_TEXT, _AUTO_VISION_CACHE_KIND
+    want_vlm = bool(force_vlm or (user_prompt and _VISUAL_DETAIL_RE.search(user_prompt)))
+    now = time.monotonic()
+    if ttl_s > 0.0:
+        with _AUTO_VISION_CACHE_LOCK:
+            if _AUTO_VISION_CACHE_TEXT and (now - _AUTO_VISION_CACHE_TS) < ttl_s:
+                if not want_vlm or _AUTO_VISION_CACHE_KIND == "Vision":
+                    return _AUTO_VISION_CACHE_TEXT, _AUTO_VISION_CACHE_KIND
+
+    cmd_bin = _resolve_vision_bin()
+    fast_data: dict[str, Any] = {}
+    try:
+        res = subprocess.run(
+            [cmd_bin, "fast", "full"],
+            capture_output=True,
+            text=True,
+            timeout=AUTO_VISION_TIMEOUT_S,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, dict):
+                fast_data = parsed
+    except Exception:
+        fast_data = {}
+
+    text = str(fast_data.get("text") or "").strip()
+    active_win = str(fast_data.get("active_window") or "").strip()
+    active_app = str(fast_data.get("active_app") or "").strip()
+    # Privacy gate BEFORE any Vision escalation: never send password/banking/polkit windows to VLM.
+    if _is_sensitive_screen(text, active_win, active_app):
+        return "", "blocked"
+
+    links = [str(u) for u in (fast_data.get("links") or [])[:8] if str(u).strip()]
     elements = [
         f"{e.get('role')}: {e.get('label')}"
-        for e in (data.get("elements") or [])[:10]
+        for e in (fast_data.get("elements") or [])[:10]
         if isinstance(e, dict) and e.get("role") and e.get("label")
     ]
-    if not text or _is_sensitive_screen(text, active_win, active_app):
-        return ""
-    parts: list[str] = []
+    ocr_failed = (not fast_data.get("ok")) or _is_garbled_ocr(text, bool(fast_data.get("ocr_low_quality")))
+
+    if ocr_failed or want_vlm:
+        vlm_text = _run_vision_vlm_fallback(cmd_bin, user_prompt=user_prompt)
+        if vlm_text:
+            parts: list[str] = []
+            if active_win or active_app:
+                parts.append(f"Окно: {f'{active_app} — {active_win}'.strip(' —')}")
+            if links:
+                parts.append("Ссылки: " + ", ".join(links))
+            if elements:
+                parts.append("Элементы UI: " + "; ".join(elements))
+            parts.append("Анализ Vision: " + vlm_text)
+            compact = " | ".join(parts)[:AUTO_VISION_MAX_CHARS]
+            with _AUTO_VISION_CACHE_LOCK:
+                _AUTO_VISION_CACHE_TS = now
+                _AUTO_VISION_CACHE_TEXT = compact
+                _AUTO_VISION_CACHE_KIND = "Vision"
+            return compact, "Vision"
+        if not text:
+            return "", "unavailable"
+
+    parts = []
     if active_win or active_app:
         parts.append(f"Окно: {f'{active_app} — {active_win}'.strip(' —')}")
     if links:
@@ -614,14 +705,15 @@ def _capture_auto_vision_text(ttl_s: float = 8.0) -> str:
     with _AUTO_VISION_CACHE_LOCK:
         _AUTO_VISION_CACHE_TS = now
         _AUTO_VISION_CACHE_TEXT = compact
-    return compact
+        _AUTO_VISION_CACHE_KIND = "RapidOCR"
+    return compact, "RapidOCR"
 
 
 def auto_inject_screen_context(
     messages: list[dict[str, Any]],
     capture_fn: Any = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Attach live 0-VRAM RapidOCR screen context (window, links, UI elements, text) to the latest user turn (KV-cache safe)."""
+    """Attach live screen context (RapidOCR with automatic Vision VLM escalation) to the latest user turn (KV-cache safe)."""
     if not AUTO_VISION_ENABLED and capture_fn is None:
         return messages, False
     if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
@@ -631,21 +723,32 @@ def auto_inject_screen_context(
     if not user_text or _AUTO_VISION_TAG in user_text:
         return messages, False
     matched = bool(_SCREEN_QUERY_RE.search(user_text))
-    # Visual follow-up continuity: if the immediately preceding turn was about screen/vision,
-    # also attach live screen context on short follow-ups ("go ahead", "what else?").
-    if not matched and len(messages) >= 2:
-        prev_txt = _msg_plain_text(messages[-2]) if isinstance(messages[-2], dict) else ""
-        if prev_txt and _SCREEN_QUERY_RE.search(prev_txt) and len(user_text) <= 80:
-            matched = True
+    recent_visual_ctx = False
+    for back in (2, 3):
+        if len(messages) >= back and isinstance(messages[-back], dict):
+            prev_txt = _msg_plain_text(messages[-back])
+            if prev_txt and _VISUAL_DETAIL_RE.search(prev_txt):
+                recent_visual_ctx = True
+            if not matched and prev_txt and _SCREEN_QUERY_RE.search(prev_txt) and len(user_text) <= 90:
+                matched = True
     if not matched:
         return messages, False
-    getter = capture_fn or _capture_auto_vision_text
-    screen_text = str(getter() or "").strip()
+    force_vlm = bool(_VISUAL_DETAIL_RE.search(user_text) or recent_visual_ctx)
+    if capture_fn is not None:
+        raw_cap = capture_fn()
+        if isinstance(raw_cap, tuple):
+            screen_text, kind = str(raw_cap[0] or "").strip(), str(raw_cap[1] or "RapidOCR")
+        else:
+            screen_text, kind = str(raw_cap or "").strip(), "RapidOCR"
+    else:
+        screen_text, kind = _capture_auto_vision_text(ttl_s=0.0, user_prompt=user_text, force_vlm=force_vlm)
     if not screen_text or _is_sensitive_screen(screen_text):
         return messages, False
+    ts_str = time.strftime("%H:%M:%S")
     note = (
-        f"\n{_AUTO_VISION_TAG} {screen_text} — "
-        "используй эти данные сразу для ответа, не проси скриншот и не запрашивай разрешение]"
+        f"\n{_AUTO_VISION_TAG} ({kind}, СВЕЖИЙ КАДР {ts_str}): {screen_text} — "
+        "ВНИМАНИЕ: экран обновился! Описывай ТОЛЬКО этот свежий кадр, НЕ повторяй старые ролики/окна из прошлых сообщений, "
+        "не проси скриншот и не запрашивай разрешение]"
     )
     out = list(messages)
     upd = dict(last_msg)
@@ -1192,7 +1295,7 @@ def make_handler(
                                     vis_msgs, vis_added = auto_inject_screen_context(parsed["messages"])
                                     if vis_added:
                                         parsed["messages"] = vis_msgs
-                                        self.log_message("auto-vision: injected live 0-VRAM RapidOCR context into latest user turn")
+                                        self.log_message("auto-vision: injected fresh live screen context into latest user turn")
                                 except Exception as vis_exc:
                                     self.log_message("auto-vision warning: %s", vis_exc)
                         parsed, dropped = trim_messages_for_context(parsed)

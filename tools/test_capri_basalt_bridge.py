@@ -721,7 +721,7 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         out1, added1 = bridge.auto_inject_screen_context(vis_msgs, capture_fn=lambda: "Konsole: cargo test OK")
         self.assertTrue(added1)
         self.assertEqual(out1[0]["content"], "Ты Капри.")
-        self.assertIn("Авто-зрение экрана (RapidOCR)", out1[1]["content"])
+        self.assertIn("Авто-зрение экрана (RapidOCR", out1[1]["content"])
         self.assertIn("cargo test OK", out1[1]["content"])
 
         # Sensitive screen (password prompt) -> blocked by privacy guard
@@ -746,6 +746,102 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         out_fu, added_fu = bridge.auto_inject_screen_context(followup_msgs, capture_fn=lambda: "Окно: Firefox | Ссылки: 74.ru")
         self.assertTrue(added_fu)
         self.assertIn("74.ru", out_fu[-1]["content"])
+
+    def test_capture_auto_vision_escalates_to_vlm_on_garbled_ocr_and_blocks_sensitive(self) -> None:
+        from unittest import mock
+
+        # Case 1: RapidOCR returns garbled text -> auto-escalate to `capri-vision see full`
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            if "fast" in cmd:
+                cp.stdout = json.dumps({
+                    "ok": True,
+                    "text": "Bключая nponyщeno Hовыe T0D-теcты",
+                    "ocr_low_quality": True,
+                    "active_app": "brave",
+                    "active_window": "YouTube",
+                    "links": ["youtube.com"],
+                    "elements": [],
+                })
+            else:
+                cp.stdout = json.dumps({
+                    "ok": True,
+                    "text": "На экране открыт ролик на YouTube с красной кнопкой подписки.",
+                })
+            return cp
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            txt, kind = bridge._capture_auto_vision_text(ttl_s=0.0, user_prompt="Что на экране?")
+        self.assertEqual(kind, "Vision")
+        self.assertIn("YouTube", txt)
+        self.assertIn("Анализ Vision:", txt)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("see", calls[1])
+
+        # Case 2: Sensitive KeePassXC window -> MUST NOT escalate to Vision VLM
+        calls_priv: list[list[str]] = []
+
+        def fake_run_priv(cmd, **_kw):
+            calls_priv.append(list(cmd))
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            cp.stdout = json.dumps({
+                "ok": True,
+                "text": "",
+                "ocr_low_quality": True,
+                "active_app": "keepassxc",
+                "active_window": "KeePassXC - Passwords",
+            })
+            return cp
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run_priv):
+            txt_p, kind_p = bridge._capture_auto_vision_text(ttl_s=0.0, user_prompt="Что на экране?")
+        self.assertEqual(txt_p, "")
+        self.assertEqual(kind_p, "blocked")
+        self.assertEqual(len(calls_priv), 1, "Sensitive window must NEVER escalate to Vision VLM")
+
+    def test_auto_vision_never_flashes_back_to_stale_frame_and_triggers_on_next_or_refresh(self) -> None:
+        from unittest import mock
+
+        # Prove default ttl_s=0.0 captures a fresh frame on consecutive calls (zero stale RAM cache)
+        frame_n = {"n": 0}
+
+        def fake_run(cmd, **_kw):
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            if "fast" in cmd:
+                frame_n["n"] += 1
+                cp.stdout = json.dumps({
+                    "ok": True,
+                    "text": f"Уникальный контент экрана номер {frame_n['n']} для проверки свежести",
+                    "ocr_low_quality": False,
+                    "active_app": "firefox",
+                    "active_window": f"Tab {frame_n['n']}",
+                })
+            else:
+                cp.stdout = json.dumps({"ok": True, "text": f"Новый ролик #{frame_n['n']}"})
+            return cp
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            t1, _ = bridge._capture_auto_vision_text(user_prompt="Что на экране?")
+            t2, _ = bridge._capture_auto_vision_text(user_prompt="Что на экране?")
+        self.assertIn("номер 1", t1)
+        self.assertIn("номер 2", t2)
+        self.assertNotEqual(t1, t2)
+
+        # Prove "Дальше, вот это что?" and "Сейчас обнови" trigger fresh Vision capture + anti-flashback notice
+        for q in ("Дальше, вот это что?", "Нет, ты не обновил. Сейчас обнови."):
+            out, added = bridge.auto_inject_screen_context(
+                [{"role": "user", "content": q}],
+                capture_fn=lambda: ("Новый ролик про кота", "Vision"),
+            )
+            self.assertTrue(added, f"Expected auto-vision trigger for: {q}")
+            self.assertIn("СВЕЖИЙ КАДР", out[0]["content"])
+            self.assertIn("НЕ повторяй старые ролики", out[0]["content"])
 
 
 if __name__ == "__main__":

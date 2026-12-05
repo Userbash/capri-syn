@@ -713,6 +713,37 @@ class CapriVisionTests(unittest.TestCase):
         self.assertEqual(len(ent["elements"]), 3)
         self.assertEqual(ent["elements"][0], {"role": "push button", "label": "Copy"})
 
+    def test_is_ocr_low_quality_and_smart_see_auto_escalates_on_garbled_ocr(self) -> None:
+        self.assertTrue(self.mod.is_ocr_low_quality("", ok=True))
+        self.assertTrue(self.mod.is_ocr_low_quality("Valid text here but failed flag", ok=False))
+        self.assertTrue(self.mod.is_ocr_low_quality("@@@ ### ||| $$$ %%% ^^^ &&& ***", ok=True))
+        # Mixed Cyrillic+Latin gibberish produced by OCR on tiny/blurry fonts
+        self.assertTrue(self.mod.is_ocr_low_quality("Bключая nponyщeno Hовыe T0D-теcты", ok=True))
+        # Clean readable Russian text stays on local RapidOCR
+        self.assertFalse(self.mod.is_ocr_low_quality("Открыт браузер Firefox с новостями Челябинска на сайте 74.ru", ok=True))
+
+        # smart_see must auto-escalate to Vision VLM when RapidOCR returns garbled text!
+        cfg = self.mod.VisionConfig(base_url="https://ext.example.invalid/v1", api_key="k", model="vlm")
+        vlm_calls = []
+
+        def fake_vlm(c, imgs, prompt="", detail=None):
+            vlm_calls.append(len(imgs))
+            return {"ok": True, "text": "На экране открыт видеоплеер YouTube."}
+
+        res = self.mod.smart_see(
+            cfg,
+            mode="full",
+            prompt="Что сейчас на экране?",
+            atspi_fn=lambda: {"ok": False, "text": "", "apps": [], "active_app": "", "active_window": ""},
+            capture_fn=lambda _m: b"raw-frame-bytes",
+            ocr_fn=lambda _b: {"ok": True, "text": "Bключая nponyщeno Hовыe T0D-теcты", "lines": 1, "elapsed_ms": 12},
+            vision_fn=fake_vlm,
+        )
+        self.assertEqual(vlm_calls, [1])
+        self.assertEqual(res["tier"], "vision")
+        self.assertTrue(res.get("escalated_from_ocr"))
+        self.assertIn("YouTube", res["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

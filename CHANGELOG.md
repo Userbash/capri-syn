@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+## [1.4.0](https://github.com/Userbash/capri-syn/compare/v1.3.0...v1.4.0) (2026-12-05)
+
+
+### Features
+
+* add Basalt local LLM bridge, 64K context guard, and Russian voice pipeline ([a639596](https://github.com/Userbash/capri-syn/commit/a63959692f4497e5265adaeaa3326d0d83ab08c4))
+* **avatar,voice,brain:** wire hidden voice emotion tags to avatar mood and add EmotionState inertia ([ce08d3b](https://github.com/Userbash/capri-syn/commit/ce08d3b9ca791a1f1230a70ea90ff7ef3d089765))
+* **bridge,registry,watch,vision:** anti-loop context hygiene, auto-web, OrcaWatch, agent/infra discovery, and JPEG single-pass ([f9e3fca](https://github.com/Userbash/capri-syn/commit/f9e3fca46c7a35f103115a00bb04c5670a910842))
+* **capri:** fix KV hysteresis/voice echo, add monitor/doc vision, reminders, pidfd jobs & parallel MCP ([0fe8fb7](https://github.com/Userbash/capri-syn/commit/0fe8fb7f6a077664576fa4a2e5fbad1709be1c3e))
+* **capri:** Linux system ops, ephemeral worker harness, Polkit elevation hardening, and voice/web-search fixes ([#1](https://github.com/Userbash/capri-syn/issues/1)) ([149581b](https://github.com/Userbash/capri-syn/commit/149581bdbffd949b9eef7b39f297a34db19c9900))
+* **linux:** add safe TDD-tested Linux diagnostics, log analysis, and desktop control CLI (capri-pc) ([aa35f48](https://github.com/Userbash/capri-syn/commit/aa35f48b0eeda1329a823db09fbc71c2dea01c06))
+* **linux:** add script security checker and top/net/containers inspection to capri-pc ([561d2c9](https://github.com/Userbash/capri-syn/commit/561d2c96de8ea3f4803b83f9f540f2eff3b6cefc))
+* **memory,voice:** harden durable memory, Russian search, GC, and streaming TTS ([7c93ff6](https://github.com/Userbash/capri-syn/commit/7c93ff61a4b2ba9834def1be0044695f7d97a282))
+* **vision,bridge:** native Basalt vision passthrough, 40px ViT alignment, D-Bus MCP recovery, and EOS degeneration recovery ([a5a2fe5](https://github.com/Userbash/capri-syn/commit/a5a2fe59a64ede7795af811f4d1159d5618436d7))
+* **vision,registry:** add direct KWin ScreenShot2 D-Bus capture and dynamic SQLite FTS5 registry ([553b834](https://github.com/Userbash/capri-syn/commit/553b834f5690f52e4c19a72e8d372b0e0d146ae7))
+* **vision,voice,watch:** auto-vision, structured UI/link OCR, Russian TTS guard ([5db1e6b](https://github.com/Userbash/capri-syn/commit/5db1e6ba3958487c206d470ff9528d381e857c54))
+* **vision:** add 3-tier AT-SPI2 + RapidOCR + Vision API cascade and MCP server ([6d4a921](https://github.com/Userbash/capri-syn/commit/6d4a921609b0600aa1ce3b189c5b9ebafe038139))
+* **voice,bridge,registry,watch:** fix subprocess leaks, add turn queue, KV prefix reuse, FTS5 memory, and screen alerts ([954a806](https://github.com/Userbash/capri-syn/commit/954a8066bf09146273a3941015d2ba0873b67469))
+* **voice:** add natural Russian neural TTS (edge-tts) with offline Piper fallback ([0bb6a57](https://github.com/Userbash/capri-syn/commit/0bb6a57517a31ed59a00235552df31bc4370edd8))
+* **voice:** add RU unit/percent/version normalization, hidden emotion tags, unified soxr resampling, and cached fillers ([47c3bc3](https://github.com/Userbash/capri-syn/commit/47c3bc3fe8c5fe19a1acc72a29033b6cc62a95ea))
+* **voice:** bilingual RU/EN code-switching (Silero RU + Kokoro EN) without mangled transliteration ([943491c](https://github.com/Userbash/capri-syn/commit/943491c8e6acef702835030f1b0fb0bc2b1424e8))
+* **voice:** support CAPRI_VOICE_IGNORE_CALL_APPS for parallel Discord + Capri audio ([bd76f63](https://github.com/Userbash/capri-syn/commit/bd76f6378570d6833c3a073bbee86137c2170a10))
+* **wayland,anim,voice:** add KWin 6 window tracker, perched lip-sync, limb sway, body-region clicks, BPM sync, and gallery ([401b751](https://github.com/Userbash/capri-syn/commit/401b7519152ac71576e73f83cab0c2b042d01cf1))
+* **wayland,security:** native KDE/KWin Wayland layer-shell backend and kdialog modal for secret prompts ([d95d263](https://github.com/Userbash/capri-syn/commit/d95d26385834e789f3953505c09ac457f71aa4a9))
+
+
+### Bug Fixes
+
+* **bridge,voice:** strip degenerate 1-2 char assistant turns to prevent EOS loops and add Silero RU stress marks ([e9e161c](https://github.com/Userbash/capri-syn/commit/e9e161c3822b7041bf8cf70a618892070a8dd9ee))
+* **ci:** install num2words in voice CI matrix ([#3](https://github.com/Userbash/capri-syn/issues/3)) ([bebdc2a](https://github.com/Userbash/capri-syn/commit/bebdc2ad2f8af4d0a90448e81494a13a596ab940))
+* enforce 16 MiB bridge body cap, fix reactive retry budget, break session-creds cycle ([abdf6d1](https://github.com/Userbash/capri-syn/commit/abdf6d16e2bb0550f998d6e4f0b8e2ddb9108974))
+* **vision,bridge:** auto-escalate low-quality OCR to Vision and prevent stale frame flashbacks ([abf5b47](https://github.com/Userbash/capri-syn/commit/abf5b47b4702e12f9c8c34057d3c058a55f780f0))
+* **vision,bridge:** silence RapidOCR MCP stderr, filter OCR noise, zero-BMP see/burst, redact bridge errors ([50f41f5](https://github.com/Userbash/capri-syn/commit/50f41f5d8e09944e6e455601972fd78a91434b07))
+* **vision:** raise analyze_images max_tokens to 1024 and disable KV cache_prompt on ephemeral local vision calls ([06176fd](https://github.com/Userbash/capri-syn/commit/06176fd8025f0d2a473eb84b4a32231fc75c578a))
+* **wayland:** fix drag pointer tracking, exact input_region scale, and universal wl_output support ([3fa8bf6](https://github.com/Userbash/capri-syn/commit/3fa8bf6c03d83883e4e67ae102f0337b89bd8f8d))
+* **wayland:** use logical monitor coordinates (width/scale) matching upstream HMon ([9d69a1c](https://github.com/Userbash/capri-syn/commit/9d69a1c05024e7c1aa4c6cb0997f09d14f7cbbdb))
+* **x11,pc:** fix XWayland chat keyboard grab/input and add Polkit GUI privilege elevation ([03356c6](https://github.com/Userbash/capri-syn/commit/03356c62760dbde4501b4a44404ab2f594eeb4d9))
+
+
+### Performance Improvements
+
+* **bridge,pc,voice:** parallelize vision/system probes, tune KV-cache hysteresis, and pad filler audio ([a3d0bfc](https://github.com/Userbash/capri-syn/commit/a3d0bfcb458bc2e6c75d51909cd92cb5885544c0))
+* **bridge,voice,session:** separate tool token budget, cache EN TTS, lazy-load Piper, and add local rollover opt-in ([5f8f76e](https://github.com/Userbash/capri-syn/commit/5f8f76e1c1419447811e0b48f6ac08d63dd9a958))
+* **bridge:** force reasoning_effort=none by default for low-latency voice replies ([d95f772](https://github.com/Userbash/capri-syn/commit/d95f772ea256c7e1055cea5c3dbc1be315b0d54d))
+* **vision:** eliminate BMP round-trip, add 8x8 tile-diff dirty-crop OCR and 60Hz PipeWire ring stream ([d44461d](https://github.com/Userbash/capri-syn/commit/d44461d5fad32af0085f1656c1c7f2927a0ccc55))
+* **voice,bridge:** local Silero v5 RU TTS (~100ms) and KV-cache-friendly 16K context trimming ([78a1442](https://github.com/Userbash/capri-syn/commit/78a1442c8c86ce86570ff45d357f11cd7c0944a8))
+* **wayland:** increase monitor query cache TTL from 2s to 30s to avoid UI thread fork/exec stalls ([0dd9b04](https://github.com/Userbash/capri-syn/commit/0dd9b043a06964efee3bf2b8d20c2cc02b162c09))
+
 ## 1.3.0 (2026-11-24)
 
 Her installers build her full pack by default: mochi's intro close-ups, cut-ins and faces come with

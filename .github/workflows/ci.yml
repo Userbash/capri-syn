@@ -113,8 +113,8 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Packages (numpy)
-        run: python -m pip install --disable-pip-version-check -q numpy
+      - name: Packages (numpy, num2words)
+        run: python -m pip install --disable-pip-version-check -q numpy num2words
 
       # Windows: the bundle's whole set from wheels only (none may need a compiler), then imported,
       # so the binding checks in the unit tests run against the real packages.

@@ -580,6 +580,10 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         payload = {"session_id": "capri-kv-abc", "messages": cleaned}
         recovered = bridge.apply_degeneration_recovery(payload, dropped)
         self.assertNotEqual(recovered["session_id"], "capri-kv-abc")
+        # KV-cache stability regression: varying dropped counts MUST map to the exact same recovery slot
+        # so Basalt never suffers 0% KV-cache hits (7-8s stalls) on consecutive turns.
+        recovered_6 = bridge.apply_degeneration_recovery(payload, 6)
+        self.assertEqual(recovered["session_id"], recovered_6["session_id"])
         self.assertGreater(float(recovered.get("presence_penalty", 0.0)), 0.0)
         self.assertIn("полных предложениях", str(recovered["messages"][0]["content"]).lower())
 
@@ -833,8 +837,8 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertIn("номер 2", t2)
         self.assertNotEqual(t1, t2)
 
-        # Prove "Дальше, вот это что?" and "Сейчас обнови" trigger fresh Vision capture + anti-flashback notice
-        for q in ("Дальше, вот это что?", "Нет, ты не обновил. Сейчас обнови."):
+        # Prove "Вот это что?" and "Обнови экран" trigger fresh Vision capture + anti-flashback notice
+        for q in ("Вот это что?", "Обнови экран, пожалуйста."):
             out, added = bridge.auto_inject_screen_context(
                 [{"role": "user", "content": q}],
                 capture_fn=lambda: ("Новый ролик про кота", "Vision"),
@@ -945,6 +949,71 @@ class CapriBasaltBridgeTest(unittest.TestCase):
         self.assertIn("--max-results", seen_cmds[0])
         self.assertNotIn("--limit", seen_cmds[0])
         self.assertIn("Test Result", txt)
+
+    def test_system_and_mcp_commands_never_hijacked_by_auto_vision(self) -> None:
+        system_prompts = [
+            "Вчера ты могла нормально обновить систему через себя, а сейчас нет.",
+            "Да не через Vision, а через MCP!",
+            "Используй MCP или терминал, обнови систему, обнови флатпаки.",
+            "Открой консоль, зайди и обнови.",
+            "Перезапусти сервис через capri-pc и проверь логи.",
+        ]
+        for q in system_prompts:
+            msgs = [
+                {"role": "user", "content": "Что на экране?"},
+                {"role": "assistant", "content": "Вижу рабочий стол."},
+                {"role": "user", "content": q},
+            ]
+            out, added = bridge.auto_inject_screen_context(msgs, capture_fn=lambda: ("Desktop", "Vision"))
+            self.assertFalse(added, f"Auto-vision must NEVER hijack system/MCP command: {q}")
+            self.assertEqual(out, msgs)
+
+    def test_web_search_engine_routing_query_cleaning_cache_and_anti_hallucination(self) -> None:
+        from unittest import mock
+
+        self.assertEqual(bridge._select_web_search_engine("последние новости про Linux сегодня"), "news")
+        self.assertEqual(bridge._select_web_search_engine("github репозиторий capri-syn"), "github")
+        self.assertEqual(bridge._select_web_search_engine("википедия квантовая запутанность"), "wikipedia")
+        self.assertEqual(bridge._select_web_search_engine("как настроить wireguard на fedora"), "web")
+
+        # Empty/timeout search MUST inject explicit anti-hallucination note instead of silently failing
+        msgs_fail = [{"role": "user", "content": "Капри, поищи в интернете погоду в Москве"}]
+        out_fail, injected_fail = bridge.auto_inject_web_search(msgs_fail, search_fn=lambda _q: "")
+        self.assertTrue(injected_fail)
+        self.assertIn("НЕ выдумывай", str(out_fail[-1]["content"]))
+
+        # Successful search MUST inject anti-re-search directive so Capri speaks results immediately
+        msgs_ok = [{"role": "user", "content": "Загугли пожалуйста свежую версию Rust"}]
+        out_ok, injected_ok = bridge.auto_inject_web_search(
+            msgs_ok, search_fn=lambda _q: "- Rust 1.88 (https://rust-lang.org): Released."
+        )
+        self.assertTrue(injected_ok)
+        self.assertIn("НЕ вызывай повторно", str(out_ok[-1]["content"]))
+
+        # System/MCP commands MUST NOT trigger web search
+        msgs_sys = [{"role": "user", "content": "Найди и перезапусти сервис через capri-pc и mcp"}]
+        out_sys, injected_sys = bridge.auto_inject_web_search(msgs_sys, search_fn=lambda _q: "should not run")
+        self.assertFalse(injected_sys)
+        self.assertEqual(out_sys, msgs_sys)
+
+        # TTL cache prevents redundant subprocess crawls for identical query
+        bridge._AUTO_WEB_CACHE.clear()
+        calls = 0
+
+        def fake_run(cmd, **_kw):
+            nonlocal calls
+            calls += 1
+            cp = mock.MagicMock()
+            cp.returncode = 0
+            cp.stdout = json.dumps({"results": [{"title": "Cached Hit", "url": "https://example.org", "snippet": "Fast"}]})
+            return cp
+
+        with mock.patch.object(bridge.subprocess, "run", side_effect=fake_run):
+            t1, st1 = bridge._run_auto_web_search_ex("cached query rust 2026")
+            t2, st2 = bridge._run_auto_web_search_ex("cached query rust 2026")
+        self.assertEqual((st1, st2), ("ok", "ok"))
+        self.assertEqual(t1, t2)
+        self.assertEqual(calls, 1)
 
 
 if __name__ == "__main__":

@@ -1433,18 +1433,22 @@ impl Avatar {
                 elog!("synaps-avatar: voice: trigger {:?} is unknown here: its reply stays silent", b.trigger);
             }
             let spoken = (his && self.voice.link.is_some()) || (unprompted && quiet.is_none());
-            // His new turn stops her. An unprompted one that will be heard waits behind her last
-            // sentences instead (events queued while she talked start the moment her text ends);
-            // at most one waits: a newer one replaces it (that one stays text).
-            let playing = self.voice.turn.filter(|_| self.voice.said.done && (self.voice.said.left() > 0 || self.voice.prev_left > 0));
-            let wait = unprompted && spoken && playing.is_some();
-            // A silent turn that isn't his (an event's, compaction, an unknown trigger) doesn't cut
-            // his spoken reply short either: it plays on, its captions kept out of the new bubble.
-            let orphan = origin != voice::Origin::His && !spoken && playing.is_some() && !self.voice.unprompted && !self.voice.prev_unprompted;
-            if orphan {
-                self.voice.orphan = true;
-            } else if self.voice.turn.is_some() && !wait {
-                self.voice_hush("new turn");
+            // Never abruptly cut off a spoken reply mid-sentence when a queued spoken turn
+            // (hands-free follow-up or unprompted event) arrives while audio is still playing.
+            // Intentional interruptions (Esc, tap, talk key, barge-in) already hush immediately.
+            let audio_left = self.voice.said.left() > 0 || self.voice.prev_left > 0;
+            let action = decide_new_turn_voice_action(
+                self.voice.turn.is_some(),
+                audio_left,
+                spoken,
+                origin,
+                self.voice.unprompted || self.voice.prev_unprompted,
+            );
+            let wait = action == NewTurnVoiceAction::Wait;
+            match action {
+                NewTurnVoiceAction::Orphan => self.voice.orphan = true,
+                NewTurnVoiceAction::Hush => self.voice_hush("new turn"),
+                NewTurnVoiceAction::Wait | NewTurnVoiceAction::Replace => {}
             }
             self.voice.pending = false;
             self.voice.hf_pending = false;
@@ -1735,10 +1739,76 @@ impl Avatar {
     }
 }
 
+/// How an incoming `new_turn` transitions an already-playing spoken turn without abruptly
+/// cutting off Capri mid-sentence when a queued spoken turn (e.g. hands-free follow-up or
+/// unprompted event) arrives before her current audio finishes playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewTurnVoiceAction {
+    /// Queue the new spoken turn behind the sentences still playing (`prev` holds the active one).
+    Wait,
+    /// Let the current spoken reply finish uninterrupted while the new silent background turn renders text.
+    Orphan,
+    /// Explicitly hush the current spoken turn (e.g. user submitted a silent typed turn).
+    Hush,
+    /// No active audio needs protection; proceed directly into the new turn.
+    Replace,
+}
+
+fn decide_new_turn_voice_action(
+    has_active_turn: bool,
+    audio_left: bool,
+    spoken: bool,
+    origin: voice::Origin,
+    cur_or_prev_unprompted: bool,
+) -> NewTurnVoiceAction {
+    if !has_active_turn {
+        return NewTurnVoiceAction::Replace;
+    }
+    if audio_left {
+        if spoken {
+            return NewTurnVoiceAction::Wait;
+        }
+        if origin != voice::Origin::His && !cur_or_prev_unprompted {
+            return NewTurnVoiceAction::Orphan;
+        }
+    }
+    NewTurnVoiceAction::Hush
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{WAKE_GONE_RETRY, WAKE_RETRY, wake_deadline, wake_mic_lost};
+    use super::{
+        NewTurnVoiceAction, WAKE_GONE_RETRY, WAKE_RETRY, decide_new_turn_voice_action,
+        wake_deadline, wake_mic_lost,
+    };
+    use crate::voice::Origin;
     use std::time::{Duration, Instant};
+
+    /// Regression test: a queued hands-free spoken turn arriving while Capri is still speaking
+    /// MUST queue behind the active audio (`Wait`) instead of firing `hush("new turn")` mid-sentence.
+    #[test]
+    fn queued_spoken_turn_waits_instead_of_cutting_off_active_speech() {
+        assert_eq!(
+            decide_new_turn_voice_action(true, true, true, Origin::His, false),
+            NewTurnVoiceAction::Wait
+        );
+        assert_eq!(
+            decide_new_turn_voice_action(true, true, true, Origin::Unprompted, false),
+            NewTurnVoiceAction::Wait
+        );
+        assert_eq!(
+            decide_new_turn_voice_action(true, true, false, Origin::Quiet, false),
+            NewTurnVoiceAction::Orphan
+        );
+        assert_eq!(
+            decide_new_turn_voice_action(true, true, false, Origin::His, false),
+            NewTurnVoiceAction::Hush
+        );
+        assert_eq!(
+            decide_new_turn_voice_action(false, false, true, Origin::His, false),
+            NewTurnVoiceAction::Replace
+        );
+    }
 
     /// A wake retry that came due while she was hidden (or a secret was on screen, or another
     /// capture was open) stays in `retry_at`: as a deadline it must never be now or past, or her

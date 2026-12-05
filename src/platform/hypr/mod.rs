@@ -7,6 +7,10 @@
 mod ipc;
 #[cfg(test)]
 mod testkit;
+// Compile the vendored pure Wayland layer_size regression tests in the workspace unit suite.
+#[cfg(test)]
+#[path = "../../../vendor/gpui-pre-linux/src/linux/wayland/layer_size.rs"]
+mod layer_size_tests;
 
 use super::{Caps, Desktop, FxZ, Hint, Monitor, MoveAnim, Place, PointerRead, Role, ShapeRect, Stage, Visible, Win, WinId, WinRect};
 use anyhow::{Context as _, Result, bail};

@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -309,6 +310,341 @@ class CapriPcSecurityAndTddTest(unittest.TestCase):
 
             # 3. PID-reuse guard: mismatched starttime MUST refuse to signal
             self.assertFalse(self.pc.terminate_pid_safe(os.getpid(), expected_starttime="0"))
+
+    def test_linux_updates_dry_run_default_and_apply_flag(self) -> None:
+        seen: list[list[str]] = []
+
+        def fake_run(cmd, timeout=5.0, input_text=None):
+            seen.append(list(cmd))
+            if "remote-ls" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "org.mozilla.firefox\t135.0\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "Updated successfully\n", "")
+
+        with mock.patch.object(self.pc.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}" if b == "flatpak" else None), \
+                mock.patch.object(self.pc, "_run", side_effect=fake_run):
+            dry = self.pc.apply_linux_updates(scope="flatpak", apply=False)
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(dry["managers"]["flatpak"]["count"], 1)
+            self.assertTrue(any("remote-ls" in c for c in seen))
+            self.assertFalse(any("update" in c for c in seen))
+
+            applied = self.pc.apply_linux_updates(scope="flatpak", apply=True)
+            self.assertTrue(applied["ok"])
+            self.assertFalse(applied["dry_run"])
+            self.assertTrue(any("update" in c and "--noninteractive" in c for c in seen))
+
+        bad = self.pc.apply_linux_updates(scope="rm-rf", apply=True)
+        self.assertFalse(bad["ok"])
+
+    def test_capri_pc_mcp_server_lists_tools_and_enforces_protections(self) -> None:
+        init = self.pc.handle_mcp_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert init is not None
+        self.assertEqual(init["result"]["serverInfo"]["name"], "capri-pc")
+
+        listed = self.pc.handle_mcp_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert listed is not None
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertTrue({"pc_status", "pc_doctor", "pc_updates", "pc_services", "pc_logs", "pc_top", "pc_net", "pc_containers", "pc_job"}.issubset(names))
+
+        # Protected service restart via MCP must be refused with isError=True
+        blocked = self.pc.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "pc_services", "arguments": {"action": "restart", "unit": "basalt.service", "apply": True}},
+        })
+        assert blocked is not None
+        self.assertTrue(blocked["result"]["isError"])
+
+    def test_distro_detection_adapts_commands_per_linux_family(self) -> None:
+        atomic = self.pc.detect_linux_distro({"ID": "bazzite", "PRETTY_NAME": "Bazzite 45", "VERSION_ID": "45"}, is_ostree=True)
+        self.assertEqual(atomic["family"], "atomic")
+        self.assertTrue(atomic["immutable_ostree"])
+        self.assertIn("rpm-ostree", atomic["recommended_commands"]["os_check"])
+
+        deb = self.pc.detect_linux_distro({"ID": "ubuntu", "ID_LIKE": "debian", "VERSION_ID": "24.04"}, is_ostree=False)
+        self.assertEqual(deb["family"], "debian")
+        self.assertIn("apt", deb["recommended_commands"]["os_check"])
+
+        arch = self.pc.detect_linux_distro({"ID": "cachyos", "ID_LIKE": "arch"}, is_ostree=False)
+        self.assertEqual(arch["family"], "arch")
+        self.assertIn("pacman", arch["recommended_commands"]["os_update"])
+
+        kern = self.pc.inspect_kernel_info(["vm.swappiness", "../../etc/passwd"])
+        self.assertTrue(kern["ok"])
+        self.assertNotIn("../../etc/passwd", kern["sysctl"])
+
+    def test_iac_check_blocks_mutating_actions_and_injections_and_runs_dry_run_only(self) -> None:
+        # Mutating actions MUST be blocked before touching subprocess
+        for bad_act in ("apply", "destroy", "delete", "exec"):
+            res = self.pc.run_iac_check("terraform", target=".", action=bad_act)
+            self.assertFalse(res["ok"])
+            self.assertIn("Blocked mutating action", res["error"])
+
+        # Zabbix host/key injection MUST be rejected
+        with mock.patch.object(self.pc.shutil, "which", return_value="/usr/bin/zabbix_get"):
+            bad_z = self.pc.run_iac_check("zabbix", host="host; rm -rf /", key="agent.ping")
+            self.assertFalse(bad_z["ok"])
+            self.assertIn("Invalid Zabbix", bad_z["error"])
+
+        # Valid terraform plan dry-run runs with -no-color and zero shell=True
+        seen_cmds: list[list[str]] = []
+
+        def fake_subproc(cmd, cwd=None, capture_output=True, text=True, timeout=45.0, check=False):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "No changes. Infrastructure is up-to-date.\n", "")
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(self.pc.shutil, "which", return_value="/usr/bin/terraform"), \
+                mock.patch.object(self.pc.subprocess, "run", side_effect=fake_subproc):
+            ok_tf = self.pc.run_iac_check("terraform", target=td, action="plan")
+        self.assertTrue(ok_tf["ok"])
+        self.assertTrue(ok_tf["dry_run"])
+        self.assertEqual(seen_cmds, [["terraform", "plan", "-no-color"]])
+
+        # Verify MCP exposes pc_distro, pc_kernel, pc_iac_check
+        listed = self.pc.handle_mcp_request({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+        assert listed is not None
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertTrue({"pc_distro", "pc_kernel", "pc_iac_check"}.issubset(names))
+
+    def test_worker_harness_ephemeral_sync_lifecycle_and_auto_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            harness = self.pc.WorkerHarness(state_dir=Path(td), max_slots=2)
+            res = harness.spawn_worker(
+                backend="local",
+                argv=[sys.executable, "-c", "print('hello-ephemeral-worker')"],
+                wait=True,
+                timeout_s=10.0,
+                isolation="none",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["returncode"], 0)
+            self.assertIn("hello-ephemeral-worker", res["output"])
+            self.assertTrue(res["destroyed"])
+            # After sync completion, worker directory and active slots MUST be completely cleaned up
+            self.assertEqual(harness.list_workers()["active_count"], 0)
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_worker_harness_slot_limit_and_explicit_kill_destroys_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            harness = self.pc.WorkerHarness(state_dir=Path(td), max_slots=1)
+            w1 = harness.spawn_worker(
+                backend="local",
+                argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+                wait=False,
+                timeout_s=30.0,
+                isolation="none",
+            )
+            self.assertTrue(w1["ok"])
+            wid = w1["id"]
+            try:
+                # Second worker must be rejected because max_slots=1 is exhausted
+                w2 = harness.spawn_worker(
+                    backend="local",
+                    argv=[sys.executable, "-c", "print('overflow')"],
+                    wait=False,
+                    timeout_s=10.0,
+                    isolation="none",
+                )
+                self.assertFalse(w2["ok"])
+                self.assertIn("slots", w2["error"].lower())
+            finally:
+                killed = harness.kill_worker(wid)
+                self.assertTrue(killed["ok"])
+                self.assertTrue(killed["destroyed"])
+            self.assertEqual(harness.list_workers()["active_count"], 0)
+
+    def test_worker_harness_blocks_protected_targets_and_gates_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            harness = self.pc.WorkerHarness(state_dir=Path(td), max_slots=2)
+            # Hard-blocked destructive command
+            bad_rm = harness.spawn_worker(backend="local", argv=["rm", "-rf", "/"], apply=True, isolation="none")
+            self.assertFalse(bad_rm["ok"])
+            self.assertIn("blocked", bad_rm["error"].lower())
+
+            # Hard-blocked protected unit mutation
+            bad_unit = harness.spawn_worker(
+                backend="local",
+                argv=["systemctl", "stop", "basalt.service"],
+                apply=True,
+                isolation="none",
+            )
+            self.assertFalse(bad_unit["ok"])
+            self.assertIn("protected", bad_unit["error"].lower())
+
+            # Mutating command without apply=True returns dry-run preview without executing
+            dry = harness.spawn_worker(
+                backend="local",
+                argv=["flatpak", "update", "-y"],
+                apply=False,
+                isolation="none",
+            )
+            self.assertTrue(dry["ok"])
+            self.assertTrue(dry["dry_run"])
+            self.assertEqual(harness.list_workers()["active_count"], 0)
+
+    def test_worker_harness_remote_ssh_iac_and_orca_builders_and_mcp_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            harness = self.pc.WorkerHarness(state_dir=Path(td), max_slots=2)
+
+            # Invalid SSH host injection must be rejected
+            bad_ssh = harness.spawn_worker(
+                backend="remote_ssh",
+                host="srv; rm -rf /",
+                argv=["uptime"],
+                isolation="none",
+            )
+            self.assertFalse(bad_ssh["ok"])
+            self.assertIn("host", bad_ssh["error"].lower())
+
+            # Valid SSH command defaults to dry-run preview with BatchMode=yes
+            dry_ssh = harness.spawn_worker(
+                backend="remote_ssh",
+                host="admin@server01.example.internal",
+                argv=["systemctl", "restart", "nginx"],
+                apply=False,
+                isolation="none",
+            )
+            self.assertTrue(dry_ssh["ok"])
+            self.assertTrue(dry_ssh["dry_run"])
+            self.assertIn("BatchMode=yes", dry_ssh["planned_argv"])
+            self.assertIn("admin@server01.example.internal", dry_ssh["planned_argv"])
+
+            # Orca delegation dry-run builds safe orca orchestration command
+            dry_orca = harness.spawn_worker(
+                backend="orca",
+                prompt="Run pytest and report failures",
+                apply=False,
+                isolation="none",
+            )
+            self.assertTrue(dry_orca["ok"])
+            self.assertTrue(dry_orca["dry_run"])
+            self.assertIn("orchestration", dry_orca["planned_argv"])
+
+            # MCP tools/list exposes all worker harness tools
+            listed = self.pc.handle_mcp_request({"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
+            assert listed is not None
+            names = {t["name"] for t in listed["result"]["tools"]}
+            self.assertTrue(
+                {"pc_worker_spawn", "pc_worker_list", "pc_worker_read", "pc_worker_kill", "pc_worker_reap", "pc_elevate"}.issubset(names)
+            )
+
+    def test_mcp_pc_elevate_and_worker_elevate_use_native_polkit_modal(self) -> None:
+        # 1. MCP pc_elevate defaults to immediate native Polkit GUI modal (the OS password dialog IS confirmation)
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, timeout=15.0):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "restarted ok\n", "")
+
+        with mock.patch.object(self.pc, "_run", side_effect=fake_run), \
+                mock.patch.object(self.pc.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("pkexec", "notify-send") else None):
+            immediate = self.pc.handle_mcp_request({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "pc_elevate", "arguments": {"argv": ["systemctl", "restart", "uupd.service"]}},
+            })
+        assert immediate is not None
+        self.assertFalse(immediate["result"]["isError"])
+        self.assertTrue(any(c[0] == "pkexec" and "uupd.service" in c for c in calls))
+
+        # 2. Explicit apply=False still supports dry-run preview
+        dry = self.pc.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "pc_elevate", "arguments": {"argv": ["systemctl", "restart", "uupd.service"], "apply": False}},
+        })
+        assert dry is not None
+        self.assertFalse(dry["result"]["isError"])
+        self.assertIn("Polkit GUI auth", dry["result"]["content"][0]["text"])
+
+        # 2. MCP pc_elevate refuses non-allowlisted / protected targets
+        bad_cmd = self.pc.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "pc_elevate", "arguments": {"argv": ["bash", "-c", "id"], "apply": True}},
+        })
+        assert bad_cmd is not None
+        self.assertTrue(bad_cmd["result"]["isError"])
+
+        bad_unit = self.pc.handle_mcp_request({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "pc_elevate", "arguments": {"argv": ["systemctl", "stop", "basalt.service"], "apply": True}},
+        })
+        assert bad_unit is not None
+        self.assertTrue(bad_unit["result"]["isError"])
+
+        # 3. WorkerHarness with elevate=True plans pkexec and refuses non-allowlisted commands
+        with tempfile.TemporaryDirectory() as td:
+            harness = self.pc.WorkerHarness(state_dir=Path(td), max_slots=2)
+            plan = harness.spawn_worker(
+                backend="local",
+                argv=["systemctl", "restart", "uupd.service"],
+                elevate=True,
+                apply=False,
+                isolation="strict",
+            )
+            self.assertTrue(plan["ok"])
+            self.assertTrue(plan["dry_run"])
+            self.assertEqual(plan["planned_argv"], ["pkexec", "systemctl", "restart", "uupd.service", "--no-pager"])
+
+            refused = harness.spawn_worker(
+                backend="local",
+                argv=["bash", "-c", "id"],
+                elevate=True,
+                apply=True,
+            )
+            self.assertFalse(refused["ok"])
+            self.assertIn("allowlist", refused["error"].lower())
+
+    def test_elevate_blocks_gtfobins_path_spoofing_and_flag_smuggling(self) -> None:
+        # Every single one of these real-world privilege-escalation vectors MUST be refused
+        attack_vectors: list[list[str]] = [
+            ["/tmp/systemctl", "status", "uupd.service"],
+            ["./systemctl", "restart", "uupd.service"],
+            ["docker", "run", "-v", "/:/mnt", "alpine", "sh"],
+            ["podman", "run", "--privileged", "alpine", "sh"],
+            ["mount", "--bind", "/tmp/evil", "/etc/passwd"],
+            ["modprobe", "evil_module"],
+            ["btrfs", "subvolume", "delete", "/"],
+            ["sysctl", "-w", "kernel.core_pattern=|/tmp/evil"],
+            ["apt-get", "-o", "APT::Update::Pre-Invoke::=/bin/sh", "update"],
+            ["apt", "-o", "Dpkg::Options::=--force-confold", "upgrade"],
+            ["dnf", "--setopt=install_weak_deps=False", "upgrade"],
+            ["dnf", "-c", "/tmp/evil.conf", "upgrade"],
+            ["pacman", "--config", "/tmp/evil.conf", "-Syu"],
+            ["systemctl", "edit", "uupd.service"],
+            ["systemctl", "link", "/tmp/evil.service"],
+            ["systemctl", "--root=/", "status", "uupd.service"],
+            ["ujust", "--justfile", "/tmp/evil.just", "update"],
+            ["ujust", "-f", "/tmp/evil.just", "update"],
+            ["systemctl", "restart", "uupd.service\nrm -rf /"],
+            ["systemctl", "restart", "uupd\x00.service"],
+            ["systemctl", "status"] + [f"arg{i}" for i in range(30)],
+            ["systemctl", "status", "a" * 300],
+        ]
+        for vec in attack_vectors:
+            clean, err = self.pc.validate_elevate_argv(vec)
+            self.assertIsNone(clean, f"Attack vector MUST be blocked: {vec}")
+            self.assertTrue(bool(err), f"Expected error reason for attack vector: {vec}")
+
+        # Safe allowlisted commands pass validation and get --no-pager hardened
+        ok_sys, err_sys = self.pc.validate_elevate_argv(["systemctl", "restart", "uupd.service"])
+        self.assertIsNone(err_sys)
+        assert ok_sys is not None
+        self.assertIn("--no-pager", ok_sys)
+
+        ok_j, err_j = self.pc.validate_elevate_argv(["journalctl", "-u", "uupd.service", "-n", "20"])
+        self.assertIsNone(err_j)
+        assert ok_j is not None
+        self.assertIn("--no-pager", ok_j)
 
 
 if __name__ == "__main__":

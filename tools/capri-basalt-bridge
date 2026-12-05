@@ -110,12 +110,23 @@ _VISUAL_DETAIL_RE = re.compile(
 _MIXED_SCRIPT_RE = re.compile(r"(?=.*[A-Za-z])(?=.*[А-Яа-яЁё])[A-Za-zА-Яа-яЁё]{3,}")
 _REAL_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
 _SCREEN_NEGATE_RE = re.compile(
-    r"(не\s+(?:на\s+|про\s+)?экран\w*|не\s+смотр\w*\s+(?:на\s+)?экран|без\s+экрана|хватит\s+про\s+экран|отстань\s+от\s+экрана)",
+    r"(не\s+(?:через\s+|на\s+|про\s+)?(?:экран\w*|vision|вижн|скрин\w*)|не\s+смотр\w*\s+(?:на\s+)?экран|"
+    r"без\s+(?:экрана|vision|вижна)|хватит\s+про\s+(?:экран|vision|вижн)|отстань\s+от\s+экрана)",
+    re.IGNORECASE,
+)
+_SYSTEM_OR_TOOL_INTENT_RE = re.compile(
+    r"(через\s+(?:mcp|эм\s*си\s*пи|терминал\w*|баш|bash|консол\w*|capri-pc)|"
+    r"обнов\w*\s+(?:систем\w*|флатпак\w*|фл[ао]д?пак\w*|flatpak\w*|пакет\w*|репо\w*|прилож\w*|bazzite|linux)|"
+    r"открой\s+(?:консол\w*|терминал\w*)|запусти\s+(?:сервис|служб|команд|скрипт|обновлен|консол|терминал)|"
+    r"перезапусти\s+|установи\s+|capri-pc|\bmcp\b|терминал\w*|консол\w*|flatpak|rpm-ostree|ujust|systemctl|\bbash\b|"
+    r"используй\s+(?:mcp|инструмент\w*|терминал|баш))",
     re.IGNORECASE,
 )
 _WEB_SEARCH_RE = re.compile(
-    r"(в\s+интернет\w*|веб[- ]?поиск\w*|ве\s+поиск\w*|погугл\w*|в\s+сети|в\s+гугл\w*|"
+    r"(в\s+интернет\w*|веб[- ]?поиск\w*|ве\s+поиск\w*|погугл\w*|загугл\w*|в\s+сети|в\s+гугл\w*|"
     r"поищи\b|найди\s+(?:мне|про|в\s+интернет\w*|в\s+сети|информац\w*|новост\w*|кто\s+такой|что\s+такое)|"
+    r"(?:узнай|проверь|посмотри)\s+в\s+интернет\w*|(?:свеж\w*|последн\w*)\s+новост\w*|"
+    r"погода\s+в\s+|курс\s+(?:доллар\w*|евро|биткоин\w*|рубл\w*)|"
     r"search\s+(?:the\s+)?web|google\s+)",
     re.IGNORECASE,
 )
@@ -130,7 +141,11 @@ _VISION_NAV_FOLLOWUP_RE = re.compile(
 )
 AUTO_WEB_SEARCH_ENABLED = os.environ.get("CAPRI_BASALT_AUTO_WEB", "1").strip().lower() not in ("0", "false", "no", "off")
 AUTO_WEB_SEARCH_BIN = os.path.expanduser(os.environ.get("CAPRI_WEB_SEARCH_BIN", "basalt-worker"))
-AUTO_WEB_SEARCH_TIMEOUT_S = max(2.0, min(20.0, float(os.environ.get("CAPRI_BASALT_AUTO_WEB_TIMEOUT", "12.0"))))
+AUTO_WEB_SEARCH_TIMEOUT_S = max(5.0, min(35.0, float(os.environ.get("CAPRI_BASALT_AUTO_WEB_TIMEOUT", "22.0"))))
+AUTO_WEB_CACHE_TTL_S = max(10.0, min(600.0, float(os.environ.get("CAPRI_BASALT_AUTO_WEB_CACHE_TTL", "120.0"))))
+_AUTO_WEB_CACHE_MAX = 32
+_AUTO_WEB_CACHE_LOCK = threading.Lock()
+_AUTO_WEB_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 _AUTO_WEB_TAG = "[Авто-веб-поиск:"
 DEFAULT_FREQ_PENALTY = max(0.0, min(1.0, float(os.environ.get("CAPRI_BASALT_FREQ_PENALTY", "0.15"))))
 DEFAULT_PRES_PENALTY = max(0.0, min(1.0, float(os.environ.get("CAPRI_BASALT_PRES_PENALTY", "0.15"))))
@@ -139,8 +154,8 @@ _SCREEN_QUERY_RE = re.compile(
     r"(экран\w*|диспле\w*|монитор\w*|рабоч\w*\s+стол\w*|посмотр\w*\s+(?:на\s+)?(?:экран|диспле|монитор|сюда|ролик|видео|окно)|"
     r"глян\w*\s+(?:на\s+)?(?:экран|сюда|ролик|видео|окно)|взглян\w*|что\s+(?:ты\s+)?видиш\w*|озвуч\w*\s+(?:экран|что\s+видиш)|"
     r"читай\s+экран|прочитай\s+(?:экран|с\s+экрана)|что\s+(?:тут|там|открыто|происходит|за\s+элемент|внутри|я\s+сейчас\s+смотр)|"
-    r"вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это|на\s+экране)|обнов\w*\s*(?:экран|кадр|скрин)?|дальше|следующ\w*\s+(?:ролик|видео|кадр)|"
-    r"переключ\w*|сменил\w*|скрин\w*|сним\w*\s+экран|кадр\w*|вижн|vision|открой\s+глаза|"
+    r"вот\s+это\s+что|а\s+это\s+что|кто\s+(?:там|это|на\s+экране)|обнов\w*\s+(?:экран\w*|кадр\w*|скрин\w*|вижн|vision)|"
+    r"следующ\w*\s+(?:ролик|видео|кадр)|скрин\w*|сним\w*\s+экран|кадр\w*|открой\s+глаза|"
     r"screen|display|monitor|screenshot|what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|look\s+at\s+(?:my\s+|the\s+)?screen|read\s+screen)",
     re.IGNORECASE,
 )
@@ -743,8 +758,32 @@ def _clean_voice_wrapper_for_intent(text: str) -> str:
     return re.sub(r"^\s*\[voice[^\]]*\]\s*", "", text or "", flags=re.IGNORECASE).strip()
 
 
-def _run_auto_web_search(query: str) -> str:
-    """Run local 0-VRAM web search via `basalt-worker search` without touching Basalt KV cache."""
+def _select_web_search_engine(query: str) -> str:
+    """Route a search query to the fastest, most relevant basalt-worker engine."""
+    low = (query or "").lower()
+    if any(k in low for k in ("github", "гитхаб", "репозитор", "repo", "релиз", "issue")):
+        return "github"
+    if any(k in low for k in ("википед", "wikipedia", "wiki")):
+        return "wikipedia"
+    if any(k in low for k in ("новост", "сегодня", "погод", "курс ", "вчера", "свеж", "последн", "news", "weather")):
+        return "news"
+    return "web"
+
+
+def _run_auto_web_search_ex(query: str) -> tuple[str, str]:
+    """Run local 0-VRAM web search via `basalt-worker search` with bounded LRU TTL cache and status reporting."""
+    norm_q = " ".join((query or "").split())[:180]
+    if not norm_q:
+        return "", "empty"
+    engine = _select_web_search_engine(norm_q)
+    cache_key = f"{engine}:{norm_q.lower()}"
+    now = time.monotonic()
+    with _AUTO_WEB_CACHE_LOCK:
+        hit = _AUTO_WEB_CACHE.get(cache_key)
+        if hit is not None and (now - hit[0]) < AUTO_WEB_CACHE_TTL_S:
+            _AUTO_WEB_CACHE.move_to_end(cache_key)
+            return hit[1], "ok"
+
     cmd_bin = AUTO_WEB_SEARCH_BIN
     if not os.path.isabs(cmd_bin):
         resolved = os.path.expanduser(os.path.join("~", ".local", "bin", cmd_bin))
@@ -752,20 +791,23 @@ def _run_auto_web_search(query: str) -> str:
             cmd_bin = resolved
     try:
         res = subprocess.run(
-            [cmd_bin, "search", query[:180], "--no-optimize", "--max-results", "4"],
+            [cmd_bin, "search", norm_q, "--no-optimize", "--engine", engine, "--max-results", "4"],
             capture_output=True,
             text=True,
             timeout=AUTO_WEB_SEARCH_TIMEOUT_S,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return "", "timeout"
     except Exception:
-        return ""
+        return "", "error"
     if res.returncode != 0 or not res.stdout.strip():
-        return ""
+        return "", "error"
     try:
         data = json.loads(res.stdout)
     except Exception:
-        return " ".join(res.stdout.split())[:1000]
+        txt = " ".join(res.stdout.split())[:1000]
+        return (txt, "ok") if txt else ("", "empty")
     results = data.get("results") if isinstance(data, dict) else (data if isinstance(data, list) else [])
     lines: list[str] = []
     for item in (results or [])[:4]:
@@ -776,14 +818,28 @@ def _run_auto_web_search(query: str) -> str:
         snippet = " ".join(str(item.get("snippet") or item.get("content") or "").split())[:180]
         if title or snippet:
             lines.append(f"- {title} ({url}): {snippet}" if url else f"- {title}: {snippet}")
-    return "\n".join(lines)[:1200]
+    joined = "\n".join(lines)[:1200]
+    if not joined:
+        return "", "empty"
+    with _AUTO_WEB_CACHE_LOCK:
+        _AUTO_WEB_CACHE[cache_key] = (time.monotonic(), joined)
+        _AUTO_WEB_CACHE.move_to_end(cache_key)
+        while len(_AUTO_WEB_CACHE) > _AUTO_WEB_CACHE_MAX:
+            _AUTO_WEB_CACHE.popitem(last=False)
+    return joined, "ok"
+
+
+def _run_auto_web_search(query: str) -> str:
+    """Backward-compatible wrapper returning formatted web-search text (empty string on failure)."""
+    text, _ = _run_auto_web_search_ex(query)
+    return text
 
 
 def auto_inject_web_search(
     messages: list[dict[str, Any]],
     search_fn: Any = None,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Attach live web-search results to the latest user turn when the user explicitly asks to search online."""
+    """Attach live web-search results (or explicit anti-hallucination failure notice) to the latest user turn."""
     if not AUTO_WEB_SEARCH_ENABLED and search_fn is None:
         return messages, False
     if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "user":
@@ -791,11 +847,22 @@ def auto_inject_web_search(
     last_msg = messages[-1]
     raw_user = _msg_plain_text(last_msg)
     user_text = _clean_voice_wrapper_for_intent(raw_user)
-    if not user_text or _AUTO_WEB_TAG in raw_user or not _WEB_SEARCH_RE.search(user_text):
+    if (
+        not user_text
+        or _AUTO_WEB_TAG in raw_user
+        or _SYSTEM_OR_TOOL_INTENT_RE.search(user_text)
+        or _CONTEXT_RESET_RE.search(user_text)
+        or not _WEB_SEARCH_RE.search(user_text)
+    ):
         return messages, False
-    # Build a clean search query, borrowing the previous user turn if the current one is just a search command.
+    # Build a clean search query, borrowing the previous user turn if the current one is just a bare command.
     q = _WEB_SEARCH_RE.sub(" ", user_text)
-    q = re.sub(r"\b(ну|так|а|не|на|экране|смотри|через|пожалуйста|мне|тогда)\b", " ", q, flags=re.IGNORECASE)
+    q = re.sub(
+        r"\b(капри|ну|так|а|не|на|экране|смотри|через|пожалуйста|мне|тогда|быстро|сейчас|скажи|расскажи)\b",
+        " ",
+        q,
+        flags=re.IGNORECASE,
+    )
     q = " ".join(q.split()).strip(" .,!?:;-")
     if len(q) < 4:
         for m in reversed(messages[:-1]):
@@ -806,14 +873,22 @@ def auto_inject_web_search(
                     break
     if len(q) < 3:
         return messages, False
-    getter = search_fn or _run_auto_web_search
-    web_text = str(getter(q) or "").strip()
-    if not web_text:
-        return messages, False
-    note = (
-        f"\n{_AUTO_WEB_TAG} запрос «{q}»:\n{web_text}\n"
-        "Ответь пользователю по этим результатам веб-поиска (на русском, без описаний экрана)]"
-    )
+    if search_fn is not None:
+        web_text = str(search_fn(q) or "").strip()
+        status = "ok" if web_text else "empty"
+    else:
+        web_text, status = _run_auto_web_search_ex(q)
+    if web_text:
+        note = (
+            f"\n{_AUTO_WEB_TAG} запрос «{q}»:\n{web_text}\n"
+            "Результаты УЖЕ получены! НЕ вызывай повторно basalt_web_search/basalt-worker search — "
+            "сразу коротко ответь и озвучь главные факты на русском с доменами источников (без описаний экрана).]"
+        )
+    else:
+        note = (
+            f"\n{_AUTO_WEB_TAG} запрос «{q}» не вернул результатов ({status}). "
+            "ЧЕСТНО скажи пользователю, что поиск не успел вернуть данные, НЕ выдумывай факты и предложи повторить запрос.]"
+        )
     out = list(messages)
     upd = dict(last_msg)
     c = last_msg.get("content")
@@ -841,8 +916,13 @@ def auto_inject_screen_context(
     user_text = _clean_voice_wrapper_for_intent(raw_user)
     if not user_text or _AUTO_VISION_TAG in raw_user:
         return messages, False
-    # Never hijack web-search requests, context resets, or explicit screen negations.
-    if _SCREEN_NEGATE_RE.search(user_text) or _WEB_SEARCH_RE.search(user_text) or _CONTEXT_RESET_RE.search(user_text):
+    # Never hijack system/Linux/MCP commands, web-search requests, context resets, or explicit screen/vision negations.
+    if (
+        _SCREEN_NEGATE_RE.search(user_text)
+        or _SYSTEM_OR_TOOL_INTENT_RE.search(user_text)
+        or _WEB_SEARCH_RE.search(user_text)
+        or _CONTEXT_RESET_RE.search(user_text)
+    ):
         return messages, False
     matched = bool(_SCREEN_QUERY_RE.search(user_text))
     # Only allow visual follow-up on explicit navigation phrases when the PREVIOUS USER turn (never assistant text!)
@@ -871,8 +951,8 @@ def auto_inject_screen_context(
     ts_str = time.strftime("%H:%M:%S")
     note = (
         f"\n{_AUTO_VISION_TAG} ({kind}, СВЕЖИЙ КАДР {ts_str}): {screen_text} — "
-        "ВНИМАНИЕ: экран обновился! Описывай ТОЛЬКО этот свежий кадр, НЕ повторяй старые ролики/окна из прошлых сообщений, "
-        "не проси скриншот и не запрашивай разрешение]"
+        "СВЕЖИЙ КАДР: используй только для ответа про экран (НЕ повторяй старые ролики/окна из прошлых сообщений; "
+        "у тебя есть полный доступ к bash, capri-pc и MCP для системных действий)]"
     )
     out = list(messages)
     upd = dict(last_msg)
@@ -1113,12 +1193,16 @@ _RECOVERY_HINT = (
 
 
 def apply_degeneration_recovery(payload: dict[str, Any], dropped_count: int) -> dict[str, Any]:
-    """Break out of a poisoned KV-cache premature-EOS attractor after stripping short stubs."""
+    """Break out of a poisoned KV-cache premature-EOS attractor after stripping short stubs.
+
+    Uses a deterministic `-rec` suffix (never per-count) so Basalt rotates off the poisoned slot
+    once and then preserves 90%+ KV-cache reuse across subsequent turns.
+    """
     if dropped_count < 2:
         return payload
     out = dict(payload)
     sid = str(out.get("session_id") or "capri-kv")
-    out["session_id"] = f"{sid}-rec{dropped_count}"
+    out["session_id"] = sid if sid.endswith("-rec") else f"{sid}-rec"
     out.setdefault("presence_penalty", 0.35)
     msgs = out.get("messages")
     if isinstance(msgs, list) and msgs:
